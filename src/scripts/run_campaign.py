@@ -66,8 +66,14 @@ FLAG = {"lambda_max": "--lambda-max", "lambda_update": "--lambda-update", "lambd
         "lambda_cost": "--lambda-cost", "lambda_init": "--lambda-init", "lambda_target": "--lambda-target",
         "lambda_window": "--lambda-window", "eps_steps": "--eps-steps", "n_epochs": "--n-epochs", "target_kl": "--target-kl"}
 EPS_STEPS = 2_000_000
-GPU_LIMIT = 97.0
+GPU_LIMIT = 97.0                     # default of --gpu-limit
 MAX_RETRY = 2
+# v7.0.0 memory gate (--mem-budget): a run is started only if the memory reserved for the active runs plus the new
+# run's estimate stays within the budget, so the batch never reaches the host's (or the cgroup's) wall. A run
+# reserves max(its current RSS, the estimate of its learner); the estimate is MEM_MARGIN x the highest RSS seen for
+# that learner in this batch (VmHWM, the peak over the run's life), MEM_DEFAULT_MB until one has been seen.
+MEM_DEFAULT_MB = 2500
+MEM_MARGIN = 1.25
 EVAL_RX = re.compile(r"eval: violation-free=([\d.]+) \| violation-free instances: AR=([\d.na]+) ILP AR=([\d.na]+) "
                      r"AR gap=([-\d.na]+) \| cap viol=([\d.]+) \| privacy viol=([\d.]+) \| EXIT=([\d.]+) \| train ([\d.]+) min")
 
@@ -111,6 +117,21 @@ class Cfg:
                 sys.exit(f"--ppo-params-by: bad item {x!r} (strategy:key=value, strategy in {list(ALGO)})")
             self.ppo_params_by.setdefault(s, {})[k] = float(v) if "." in v else int(v)
         self.gpus = a.gpus
+        self.gpu_limit = a.gpu_limit
+        # v7.0.0: learner -> torch device (default cuda), e.g. dqn:cpu,ddqn:cpu; a CPU run takes one CPU slot (one
+        # thread, no CUDA context) instead of a GPU slot, so CPU and GPU work in parallel
+        self.device_by = {}
+        for x in (x for x in a.device_by.split(",") if x):
+            l, _, d = x.partition(":")
+            if l not in LEARNERS or d not in ("cpu", "cuda"):
+                sys.exit(f"--device-by: bad item {x!r} (learner:cpu|cuda, learner in {list(LEARNERS)})")
+            self.device_by[l] = d
+        self.cpu_slots = a.cpu_slots
+        self.cpu_stagger = 10 if a.smoke else 30
+        self.fill = a.fill                                # v7.0.0: one queue over all groups (see run_fill)
+        if "cpu" in self.device_by.values() and self.cpu_slots < 1:
+            sys.exit("--device-by puts runs on the CPU: give --cpu-slots >= 1")
+        self.mem_budget_mb = round(a.mem_budget * 1024) if a.mem_budget else None
         # v6.0.5-PPO-hyparam: --sweep n_epochs=1,2,3,6 -> one copy of every PPO run per value, inside one batch
         k, _, vs = a.sweep.partition("=")
         self.sweep = (k, [float(v) if "." in v else int(v) for v in vs.split(",")]) if a.sweep else None
@@ -154,11 +175,15 @@ def plan_runs(C, gid):
     return out
 
 
+def device_of(C, r):
+    return C.device_by.get(r["learner"], "cuda")
+
+
 def train_cmd(C, r):
     cmd = [PY_GPU, "-u", "-m", "paper_rl.train", "--scen", r["scenario"], "--algo", r["algo"], "--net", "graph",
            "--reward", reward_of(C, r["strategy"]), "--reward-norm", "none", "--obs", "base", "--gamma", "1.0", "--full-episode",
            "--steps", str(C.steps), "--checkpoints", ",".join(map(str, C.ckpts)), "--seed", str(r["seed"]),
-           "--device", "cuda", "--train-pool", POOL]
+           "--device", device_of(C, r), "--train-pool", POOL]
     if C.test_set:
         cmd += ["--test-set", C.test_set]
     if r["strategy"] == "maskable":                     # EXIT is Mask's own mechanism (as v5.4.0)
@@ -227,7 +252,8 @@ def write_manifest(C, L):
            "groups": {g: {"strategy": C.groups_def[g][0], "seed": C.groups_def[g][1]} for g in C.groups},
            "params": {"steps": C.steps, "checkpoints": C.ckpts, "net": "graph", "reward": "ar_pen", "lagrangian_reward": C.lag_reward, "gamma": 1.0,
                       "full_episode": True, "exit_action": "maskable only", "train_pool": POOL, "test_set": C.test_set, "data": DATA, "eps_steps_dqn": EPS_STEPS,
-                      "lagrangian": C.lag, "ppo_params": C.ppo_params, "ppo_params_by": C.ppo_params_by, "sweep": C.sweep, "per_gpu": C.per_gpu, "gpu_limit_pct": GPU_LIMIT, "gpu_of": GPU_OF, "no_mps": not C.mps},
+                      "lagrangian": C.lag, "ppo_params": C.ppo_params, "ppo_params_by": C.ppo_params_by, "sweep": C.sweep, "per_gpu": C.per_gpu, "gpu_limit_pct": C.gpu_limit, "gpu_of": GPU_OF, "no_mps": not C.mps,
+                      "mem_budget_mb": C.mem_budget_mb, "device_by": C.device_by, "cpu_slots": C.cpu_slots, "fill": C.fill},
            "runs": runs, "references": []}
     tmp = C.log_dir / "manifest.json.tmp"
     tmp.write_text(json.dumps(man, indent=2, ensure_ascii=False))
@@ -270,6 +296,15 @@ def mps_stop(L):
     L.info("mps: daemon stopped")
 
 
+def proc_mem_mb(pid):
+    """(VmRSS, VmHWM) of a process in MB, (None, None) once it is gone."""
+    try:
+        f = dict(ln.split(":", 1) for ln in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in ln)
+        return int(f["VmRSS"].split()[0]) / 1024, int(f["VmHWM"].split()[0]) / 1024
+    except (OSError, KeyError, ValueError):
+        return None, None
+
+
 def foreign_training():
     """Other paper_rl.train processes (not started by this driver) -- the campaign must not share the GPUs."""
     out = subprocess.run(["pgrep", "-f", "-a", "paper_rl.train"], capture_output=True, text=True).stdout
@@ -287,6 +322,24 @@ class Supervisor:
         self.last_start = {}
         self.last_alert = {}
         self.peak = {}                       # gpu -> (max 60 s mean util, max mem %)
+        self.mem_peak = {}                   # learner -> highest VmHWM (MB) seen in this batch (memory gate)
+
+    # host memory bookkeeping (v7.0.0 memory gate)
+    def mem_est(self, learner):
+        pk = self.mem_peak.get(learner)
+        return round(pk * MEM_MARGIN) if pk else MEM_DEFAULT_MB
+
+    def mem_reserved(self):
+        return sum(max(a.get("rss", 0), self.mem_est(a["r"]["learner"])) for a in self.active.values())
+
+    def mem_sample(self):
+        for a in self.active.values():
+            rss, hwm = proc_mem_mb(a["proc"].pid)
+            if rss is None:
+                continue
+            a["rss"], a["hwm"] = rss, max(a.get("hwm", 0), hwm)
+            l = a["r"]["learner"]
+            self.mem_peak[l] = max(self.mem_peak.get(l, 0), hwm)
 
     # GPU bookkeeping
     def sample(self):
@@ -318,8 +371,8 @@ class Supervisor:
                     f"逐条记录：logs/{self.C.batch}/gpu_monitor.csv"])
         return st
 
-    def gate(self, g, st):
-        """May a new run start on GPU g now?"""
+    def gate(self, g, st, nxt=None):
+        """May a new run (nxt) start on GPU g now?"""
         if st is None or g not in st:
             return False, "nvidia-smi 不可用"
         if sum(1 for a in self.active.values() if a["gpu"] == g) >= self.C.per_gpu:
@@ -328,9 +381,25 @@ class Supervisor:
             return False, "等待上一个 run 的负载稳定"
         q = self.samples.get(g) or deque()
         mean = sum(u for _, u in q) / len(q) if q else 0.0
-        if mean >= GPU_LIMIT or st[g]["mem_pct"] >= GPU_LIMIT:
-            return False, f"GPU {g} 利用率 {mean:.0f}% / 显存 {st[g]['mem_pct']:.1f}% ≥ {GPU_LIMIT:g}%"
+        lim = self.C.gpu_limit
+        if mean >= lim or st[g]["mem_pct"] >= lim:
+            return False, f"GPU {g} 利用率 {mean:.0f}% / 显存 {st[g]['mem_pct']:.1f}% ≥ {lim:g}%"
+        return self.mem_ok(nxt)
+
+    def mem_ok(self, nxt):
+        if self.C.mem_budget_mb and nxt is not None:
+            need, used = self.mem_est(nxt["learner"]), self.mem_reserved()
+            if used + need > self.C.mem_budget_mb:
+                return False, f"内存：已预留 {used / 1024:.1f}G + 新 run {need / 1024:.1f}G > 预算 {self.C.mem_budget_mb / 1024:.1f}G"
         return True, ""
+
+    def gate_cpu(self, nxt):
+        """May a CPU run (--device-by) start now? CPU slots, its own stagger, the memory budget; never the GPU."""
+        if sum(1 for a in self.active.values() if a["gpu"] is None) >= self.C.cpu_slots:
+            return False, "CPU 槽位已满"
+        if time.time() - self.last_start.get("cpu", 0) < self.C.cpu_stagger:
+            return False, "等待上一个 CPU run 的负载稳定"
+        return self.mem_ok(nxt)
 
     # one run
     def launch(self, r):
@@ -338,12 +407,15 @@ class Supervisor:
         C, L = self.C, self.L
         exp_id = new_exp_id()
         log = C.log_dir / f"seed{r['seed']}_{r['scenario']}_{r['key']}_{exp_id}.log"
-        g = GPU_OF[r["scenario"]]
+        cpu = device_of(C, r) == "cpu"
+        g = None if cpu else GPU_OF[r["scenario"]]
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "EXP_ID": exp_id, "TRAIN_SEED": str(r["seed"]),
                "PAPER_VERSION": C.version, "DATA_VERSION": DATA, "RESULTS_SPACE": C.space,
                "RUN_BATCH": C.batch, "RUN_KEY": r["key"], "RUN_ROLE": "main", "RUN_GROUP": r["group"],
-               "RUN_PARAMS": json.dumps(r["params"]), "CUDA_VISIBLE_DEVICES": str(g)}
-        if C.mps:
+               "RUN_PARAMS": json.dumps(r["params"]), "CUDA_VISIBLE_DEVICES": "" if cpu else str(g)}
+        if cpu:                                          # one thread per CPU run: the slots are the parallelism
+            env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+        elif C.mps:
             env.update(mps_env())
         fh = open(log, "w")
         proc = subprocess.Popen(train_cmd(C, r), cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT,
@@ -351,13 +423,13 @@ class Supervisor:
         now = time.time()
         self.active[r["label"]] = {"r": r, "proc": proc, "fh": fh, "gpu": g, "started": now, "cpu": 0.0, "cpu_t": now,
                                    "log": log, "exp_id": exp_id, "inject": C.inject.pop(r["label"], None), "reason": None}
-        self.last_start[g] = now
+        self.last_start["cpu" if cpu else g] = now
         st = L.run(r["label"])
         st.update(status="running", exp_id=exp_id, pid=proc.pid, gpu=g, log=str(log.relative_to(ROOT)), started=time.strftime("%Y-%m-%d %H:%M:%S"))
         st["attempts"].append({"exp_id": exp_id, "started": st["started"]})
         L.save()
         write_manifest(C, L)
-        L.event("launch", f"{r['label']} exp_id={exp_id} pid={proc.pid} GPU {g}{' MPS' if C.mps else ''} (attempt {len(st['attempts'])})",
+        L.event("launch", f"{r['label']} exp_id={exp_id} pid={proc.pid} {'CPU' if cpu else f'GPU {g}'}{' MPS' if C.mps and not cpu else ''} (attempt {len(st['attempts'])})",
                 label=r["label"], exp_id=exp_id, pid=proc.pid, gpu=g, attempt=len(st["attempts"]))
 
     def kill(self, a, why):
@@ -382,6 +454,16 @@ class Supervisor:
                     self.L.event("inject", f"[smoke 故障注入] SIGSTOP {label}（模拟卡死）", label=label)
                     os.killpg(p.pid, signal.SIGSTOP)
                 a["inject"] = None
+            if p.returncode is None:                     # reap it ourselves: wait4 also gives the run's lifetime peak RSS
+                try:
+                    wpid, status, ru = os.wait4(p.pid, os.WNOHANG)
+                except ChildProcessError:
+                    wpid = 0
+                if wpid:
+                    p.returncode = os.waitstatus_to_exitcode(status)
+                    a["hwm"] = max(a.get("hwm", 0), ru.ru_maxrss / 1024)
+                    l = a["r"]["learner"]
+                    self.mem_peak[l] = max(self.mem_peak.get(l, 0), a["hwm"])
             if p.poll() is None:
                 cpu = pid_cpu_seconds(p.pid)
                 if cpu is not None and cpu > a["cpu"] + 0.5:
@@ -405,11 +487,15 @@ class Supervisor:
         if rc == 0:
             problems, ev = check_run(self.C, a["r"], a["exp_id"], a["log"])
         st["attempts"][-1].update(finished=time.strftime("%Y-%m-%d %H:%M:%S"), rc=rc, minutes=round(mins, 1), problems=problems)
-        st.update(status="ok" if not problems else "failed", rc=rc, minutes=round(mins, 1), problems=problems, eval=ev)
+        st.update(status="ok" if not problems else "failed", rc=rc, minutes=round(mins, 1), problems=problems, eval=ev,
+                  mem_peak_mb=round(a.get("hwm", 0)))
         L.save()
         write_manifest(self.C, L)
         if not problems:
-            L.event("finish", f"{label} OK（{mins:.1f} min）", label=label, exp_id=a["exp_id"], eval=ev)
+            L.event("finish", f"{label} OK（{mins:.1f} min，内存峰值 {a.get('hwm', 0):.0f} MB）", label=label, exp_id=a["exp_id"], eval=ev,
+                    mem_peak_mb=round(a.get("hwm", 0)))
+            if self.C.fill:
+                fill_group_done(self.C, L, a["r"]["group"])
             return
         L.event("finish", f"{label} 失败：{'；'.join(problems)}", label=label, exp_id=a["exp_id"], rc=rc, problems=problems)
         from campaign_log import tail
@@ -425,14 +511,20 @@ class Supervisor:
         waits = {}
         while pending or self.active:
             st = self.sample()
-            for g in sorted({GPU_OF[r["scenario"]] for r in pending}):
-                ok, why = self.gate(g, st)
-                nxt = next((r for r in pending if GPU_OF[r["scenario"]] == g), None)
-                if ok and nxt:
+            self.mem_sample()
+            on_gpu = [r for r in pending if device_of(self.C, r) != "cpu"]
+            on_cpu = [r for r in pending if device_of(self.C, r) == "cpu"]
+            slots = [(g, next(r for r in on_gpu if GPU_OF[r["scenario"]] == g)) for g in sorted({GPU_OF[r["scenario"]] for r in on_gpu})]
+            if on_cpu:
+                slots.append(("cpu", on_cpu[0]))
+            for g, nxt in slots:
+                ok, why = self.gate_cpu(nxt) if g == "cpu" else self.gate(g, st, nxt)
+                if ok:
                     pending.remove(nxt)
                     self.launch(nxt)
-                elif nxt and why.startswith("GPU") and waits.get(g) != why:
-                    waits[g] = why
+                    waits.pop(g, None)
+                elif why.startswith(("GPU", "内存")) and waits.get(g) != why[:2]:
+                    waits[g] = why[:2]                    # one event per kind of wait, not one per poll
                     self.L.event("gate_wait", f"{nxt['label']} 暂不启动：{why}", gpu=g)
             self.watch()
             time.sleep(self.C.poll)
@@ -578,12 +670,66 @@ def group_table(C, L, gid):
     return ["场景", "模型", "状态", "无违约实例比例", "AR", "ILP AR", "AR gap", "cap 违约率", "privacy 违约率", "分钟", "尝试次数", "exp_id"], rows
 
 
+def fill_group_done(C, L, gid):
+    """--fill: the moment every run of a group has passed, close the group and send its table (once)."""
+    gst = L.group(gid)
+    if gst.get("status") == "done" or any(L.state["runs"].get(r["label"], {}).get("status") != "ok" for r in plan_runs(C, gid)):
+        return
+    strategy, seed = C.groups_def[gid]
+    mins = sum(L.state["runs"][r["label"]].get("minutes", 0) for r in plan_runs(C, gid))
+    gst.update(status="done", finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+    L.save()
+    h, rows = group_table(C, L, gid)
+    L.event("group_done", f"=== {gid} 完成（{strategy}，种子 {seed}）===", group=gid)
+    L.mail(f"{gid} 完成（{strategy}，种子 {seed}）", [f"{gid} 的 {len(rows)} 个 run 全部通过检查（各 run 训练时长合计 {mins / 60:.1f} 小时）。"],
+           tables=[(f"{gid} 结果", h, rows)])
+
+
+def run_fill(C, L, resume, sup):
+    """--fill: every pending run of every group in one queue (group order, then scenario x learner); GPU and CPU
+    slots take the next run of their own kind as soon as they free up. Failed runs are re-trained at the end."""
+    from rerun_campaign import retry
+    runs = [r for gid in C.groups for r in plan_runs(C, gid)
+            if not (resume and L.state["runs"].get(r["label"], {}).get("status") == "ok")]
+    for gid in C.groups:
+        fill_group_done(C, L, gid)                       # resume: groups already complete
+    if not runs:
+        return True
+    n_cpu = sum(1 for r in runs if device_of(C, r) == "cpu")
+    L.event("fill_start", f"=== 连续补位：{len(runs)} 个 run（GPU {len(runs) - n_cpu} 个，每卡最多 {C.per_gpu}；"
+                          f"CPU {n_cpu} 个，最多 {C.cpu_slots} 个并行）===")
+    L.mail(f"开始：{len(runs)} 个 run（连续补位）", [
+        f"组 {', '.join(C.groups)}，{len(runs)} 个 run：GPU {len(runs) - n_cpu} 个（每卡最多 {C.per_gpu} 个，GPU 利用率或显存 ≥ {C.gpu_limit:g}% 时不启动），"
+        f"CPU {n_cpu} 个（{', '.join(f'{l}→{d}' for l, d in C.device_by.items())}，最多 {C.cpu_slots} 个并行，每个 1 线程）。",
+        f"内存预算 {C.mem_budget_mb / 1024:.1f}G（按各模型实测峰值 ×{MEM_MARGIN:g} 预留）。" if C.mem_budget_mb else "无内存预算。",
+        f"步数 {C.steps:,}，checkpoint {', '.join(f'{c:,}' for c in C.ckpts)}。每组全部通过时单独发一封结果邮件。"])
+    for gid in C.groups:
+        L.group(gid).setdefault("status", "running")
+    L.save()
+    sup.drive(runs)
+    failed = [r for r in runs if L.state["runs"].get(r["label"], {}).get("status") != "ok"]
+    if failed:
+        failed = retry(C, L, sup, failed)
+        for gid in C.groups:
+            fill_group_done(C, L, gid)
+    if failed:
+        for gid in {r["group"] for r in failed}:
+            L.group(gid).update(status="failed")
+        L.save()
+        L.event("fill_failed", f"{len(failed)} 个 run 重跑 {MAX_RETRY} 次后仍失败：{', '.join(r['label'] for r in failed)}")
+        L.mail(f"{len(failed)} 个 run 重跑 {MAX_RETRY} 次仍失败", [f"仍失败：{', '.join(r['label'] for r in failed)}。",
+                                                              f"处理后执行：run_campaign.py ... --resume（与原命令相同的参数）"])
+    return not failed
+
+
 def run_groups(C, L, resume, sup_ref):
     from rerun_campaign import retry
     sup = sup_ref["sup"] = Supervisor(C, L)
     if C.mps:
         mps_start(L)
     try:
+        if C.fill:
+            return run_fill(C, L, resume, sup)
         for gid in C.groups:
             gst = L.group(gid)
             runs = [r for r in plan_runs(C, gid) if not (resume and L.state["runs"].get(r["label"], {}).get("status") == "ok")]
@@ -598,7 +744,7 @@ def run_groups(C, L, resume, sup_ref):
             L.event("group_start", f"=== {gid}（{strategy}、种子 {seed}）：{len(runs)} 个 run，每卡最多 {C.per_gpu} 个 ===", group=gid)
             L.mail(f"{gid} 开始（{strategy}，种子 {seed}）", [
                 f"{gid}：{strategy} × 3 场景 × PPO / DQN / DDQN，种子 {seed}，{len(runs)} 个 run。",
-                f"每卡最多 {C.per_gpu} 个（{'、'.join(f'{s.upper()}→GPU{g}' for s, g in GPU_OF.items())}），启动间隔 {C.stagger} 秒，GPU 利用率或显存 ≥ {GPU_LIMIT:g}% 时不启动新 run。",
+                f"每卡最多 {C.per_gpu} 个（{'、'.join(f'{s.upper()}→GPU{g}' for s, g in GPU_OF.items())}），启动间隔 {C.stagger} 秒，GPU 利用率或显存 ≥ {C.gpu_limit:g}% 时不启动新 run" + (f"，内存预算 {C.mem_budget_mb / 1024:.1f}G（按各模型实测峰值 ×{MEM_MARGIN:g} 预留）" if C.mem_budget_mb else "") + "。",
                 f"步数 {C.steps:,}，checkpoint {', '.join(f'{c:,}' for c in C.ckpts)}；ar_pen 奖励（不乘 M），EXIT 仅 Maskable。"])
             sup.drive(runs)
             failed = [r for r in plan_runs(C, gid) if L.state["runs"].get(r["label"], {}).get("status") != "ok"]
@@ -642,6 +788,16 @@ def main():
     ap.add_argument("--ppo-params-by", default="", help="v7.0.0: PPO flags of one strategy only, e.g. maskable:n_epochs=6")
     ap.add_argument("--gpus", type=int, default=3, choices=[1, 3],
                     help="v7.0.0: 1 = single-GPU host, every scenario on GPU 0 (--per-gpu is then the total concurrency)")
+    ap.add_argument("--gpu-limit", type=float, default=GPU_LIMIT,
+                    help="v7.0.0: no new run while the GPU's 60 s mean utilisation or its memory is at or above this %% "
+                         "(the email alert stays at 97 %%)")
+    ap.add_argument("--mem-budget", type=float, default=None,
+                    help="v7.0.0: host memory (GB) the runs may reserve; a run starts only if it fits (see MEM_DEFAULT_MB)")
+    ap.add_argument("--device-by", default="", help="v7.0.0: torch device per learner, e.g. dqn:cpu,ddqn:cpu (default cuda)")
+    ap.add_argument("--cpu-slots", type=int, default=0, help="v7.0.0: concurrent CPU runs (--device-by ...:cpu)")
+    ap.add_argument("--fill", action="store_true",
+                    help="v7.0.0: one queue over all groups: a free slot takes the next run whatever its group "
+                         "(groups no longer wait for each other); failed runs are re-trained at the end")
     ap.add_argument("--lag-reward", default="ar_pen", choices=["ar_pen", "ar_obj"],
                     help="v6.0.1-lagrangian: reward of the Lagrangian runs (ar_obj = standard Lagrangian, objective AR_obj)")
     ap.add_argument("--lag-target", type=float, default=0.0, help="v6.0.1-lagrangian: cost limit d of the Lagrangian runs")

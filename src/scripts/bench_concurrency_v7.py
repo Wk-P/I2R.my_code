@@ -26,7 +26,8 @@ SPACE, LOG = "bench_v7", ROOT / "logs" / "bench_v7"
 def cfg(steps):
     ns = argparse.Namespace(smoke=False, batch="bench_v7", version="v7.0.0-bench", groups="G1,G2", per_gpu=99, no_mps=True,
                             label=None, test_set=None, learners="ppo,dqn,ddqn", ppo_params="",
-                            ppo_params_by="maskable:n_epochs=6", sweep="", lag_reward="ar_obj", lag_target=0.001, gpus=1)
+                            ppo_params_by="maskable:n_epochs=6", sweep="", lag_reward="ar_obj", lag_target=0.001, gpus=1,
+                            gpu_limit=RC.GPU_LIMIT, mem_budget=None, device_by="", cpu_slots=0, fill=False)
     C = RC.Cfg(ns)
     C.steps, C.ckpts = steps, []
     return C

@@ -77,7 +77,10 @@ def main():
                             ppo_params_by=",".join(f"{s}:{k}={v}" for s, d in (P.get("ppo_params_by") or {}).items() for k, v in d.items()),
                             sweep=f"{sw[0]}={','.join(map(str, sw[1]))}" if sw else "",
                             lag_reward=P.get("lagrangian_reward", "ar_pen"), lag_target=(P.get("lagrangian") or {}).get("lambda_target", 0.0),
-                            gpus=gpus)
+                            gpus=gpus, gpu_limit=P.get("gpu_limit_pct", RC.GPU_LIMIT),
+                            mem_budget=P["mem_budget_mb"] / 1024 if P.get("mem_budget_mb") else None,
+                            device_by=",".join(f"{l}:{d}" for l, d in (P.get("device_by") or {}).items()),
+                            cpu_slots=P.get("cpu_slots", 0), fill=bool(P.get("fill")))
     C = RC.Cfg(ns)
     if gpus == 1:
         RC.GPU_OF.update({s: 0 for s in RC.SCENARIOS})
