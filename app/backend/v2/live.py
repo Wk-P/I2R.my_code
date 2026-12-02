@@ -336,7 +336,8 @@ def cpu_sample() -> dict:
             if de < 0:                                   # counter wrapped
                 de += int(_read(d / "max_energy_range_uj") or 0)
             out["power"].append({"name": name if ":" not in d.name[11:] else f"{name} {d.name.split(':')[1]}", "w": round(de / 1e6 / (now - prev[1]), 1)})
-    out["power_readable"] = readable and bool(_rapl_domains())
+    out["power_present"] = bool(_rapl_domains())         # no counters at all (e.g. a WSL2 VM): nothing to make readable
+    out["power_readable"] = readable and out["power_present"]
     return out
 
 

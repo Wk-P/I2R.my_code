@@ -60,6 +60,12 @@ const powerOpt = computed(() => {
   return chart(ns.map((n, k) => line(short(n), COLORS[k % 4], pts((c) => c.power?.find((x) => x.name === n)?.w))), { min: 0 }, "W");
 });
 const readable = computed(() => cur.value.power_readable);
+// false only when the host has no RAPL counters at all (e.g. WSL2); undefined from an older backend = keep the root hint
+const present = computed(() => cur.value.power_present !== false);
+// no cpufreq / coretemp in the sampled window (e.g. WSL2): say so instead of drawing an empty chart
+const hasFreq = computed(() => props.samples.some((s) => s.cpu?.freq != null) || cur.value.freq != null);
+const hasTemp = computed(() => props.samples.some((s) => s.cpu?.temps?.length) || !!cur.value.temps?.length);
+const NA = () => t("此环境不提供该数据（如 WSL2 虚拟机）", "Not provided by this environment (e.g. a WSL2 VM)");
 const miniH = window.matchMedia?.("(max-width: 700px)").matches ? 90 : 120;
 // as root, once: a udev rule makes the counters owned (read-only) by the panel's user, also after a reboot
 const CMD = `echo 'SUBSYSTEM=="powercap", ACTION=="add", RUN+="/bin/chown soar009 /sys%p/energy_uj"' > /etc/udev/rules.d/90-rapl-soar009.rules
@@ -82,11 +88,14 @@ udevadm control --reload-rules && udevadm trigger --subsystem-match=powercap --a
       </div>
       <div class="minis">
         <div><h3>{{ t("利用率 %", "Utilisation %") }}</h3><Chart :option="utilOpt" :height="miniH" /></div>
-        <div><h3>{{ t("平均频率 MHz", "Mean clock MHz") }}</h3><Chart :option="freqOpt" :height="miniH" /></div>
-        <div><h3>{{ t("封装温度 °C", "Package temperature °C") }}</h3><Chart :option="tempOpt" :height="miniH" /></div>
+        <div><h3>{{ t("平均频率 MHz", "Mean clock MHz") }}</h3>
+          <Chart v-if="hasFreq" :option="freqOpt" :height="miniH" /><div v-else class="na small">{{ NA() }}</div></div>
+        <div><h3>{{ t("封装温度 °C", "Package temperature °C") }}</h3>
+          <Chart v-if="hasTemp" :option="tempOpt" :height="miniH" /><div v-else class="na small">{{ NA() }}</div></div>
         <div>
           <h3>{{ t("功耗 W（RAPL）", "Power W (RAPL)") }}</h3>
           <Chart v-if="readable" :option="powerOpt" :height="miniH" />
+          <div v-else-if="!present" class="na small">{{ t("此环境没有 RAPL 功耗计数器（如 WSL2 虚拟机），无法显示；可在宿主机用 HWiNFO 等工具查看。", "This environment has no RAPL power counters (e.g. a WSL2 VM); use a host tool such as HWiNFO.") }}</div>
           <div v-else class="noperm small">
             {{ t("功耗计数器只有 root 可读。用 root 执行一次（只授权给 soar009、只读，重启后仍有效）：", "The power counters are root-only. Run once as root (read-only, for soar009 only, kept after a reboot):") }}
             <code>{{ CMD }}</code>
@@ -106,6 +115,7 @@ h3 { margin: 4px 0 0; }
 .minis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .minis > * { min-width: 0; }
 .noperm { margin-top: 8px; padding: 8px 10px; background: var(--warn-soft); color: var(--warn); border-radius: 8px; line-height: 1.6; }
+.na { margin-top: 8px; padding: 8px 10px; background: var(--panel); color: var(--dim); border: 1px dashed var(--border); border-radius: 8px; line-height: 1.6; }
 .noperm code { display: block; margin-top: 4px; word-break: break-all; white-space: pre-wrap; color: var(--text); background: var(--panel); padding: 4px 6px; border-radius: 4px; }
 @media (max-width: 1100px) { .minis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 700px) { .minis { grid-template-columns: 1fr; } }
