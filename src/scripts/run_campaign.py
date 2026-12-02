@@ -101,6 +101,16 @@ class Cfg:
         self.test_set = a.test_set                        # v6.0.4: fixed test set (None: the seed's 400-instance split)
         self.learners = tuple(a.learners.split(","))      # v6.0.0.1: PPO-only batches
         self.ppo_params = {k: (float(v) if "." in v else int(v)) for k, v in (x.split("=") for x in a.ppo_params.split(",") if x)}
+        # v7.0.0: PPO flags of one strategy only (strategy:k=v,...), so every strategy keeps its final setting in one
+        # batch (e.g. maskable:n_epochs=6 = v6.0.5); applied on top of --ppo-params
+        self.ppo_params_by = {}
+        for x in (x for x in a.ppo_params_by.split(",") if x):
+            s, _, kv = x.partition(":")
+            k, _, v = kv.partition("=")
+            if s not in ALGO or not k or not v:
+                sys.exit(f"--ppo-params-by: bad item {x!r} (strategy:key=value, strategy in {list(ALGO)})")
+            self.ppo_params_by.setdefault(s, {})[k] = float(v) if "." in v else int(v)
+        self.gpus = a.gpus
         # v6.0.5-PPO-hyparam: --sweep n_epochs=1,2,3,6 -> one copy of every PPO run per value, inside one batch
         k, _, vs = a.sweep.partition("=")
         self.sweep = (k, [float(v) if "." in v else int(v) for v in vs.split(",")]) if a.sweep else None
@@ -120,7 +130,7 @@ def key_of(l, strategy):
 
 
 def own_params(C, l, strategy):
-    p = dict(C.ppo_params) if l == "ppo" else {"eps_steps": EPS_STEPS}
+    p = {**C.ppo_params, **C.ppo_params_by.get(strategy, {})} if l == "ppo" else {"eps_steps": EPS_STEPS}
     if strategy == "lagrangian":
         p.update(C.lag, **({"lambda_window": "rollout"} if l == "ppo" else {}))
     return p
@@ -172,6 +182,11 @@ def title(C, strategies, runs):
     if flags:
         zh.append(f"PPO {flags}（其余同 v6.0.0）")
         en.append(f"PPO {flags} (otherwise as v6.0.0)")
+    for s, kv in C.ppo_params_by.items():
+        if s in strategies:
+            f = ", ".join(f"{k}={v}" for k, v in kv.items())
+            zh.append(f"{s} 的 PPO：{f}")
+            en.append(f"PPO of {s}: {f}")
     if C.test_set:
         zh.append(f"测试集 {C.test_set}")
         en.append(f"test set {C.test_set}")
@@ -212,7 +227,7 @@ def write_manifest(C, L):
            "groups": {g: {"strategy": C.groups_def[g][0], "seed": C.groups_def[g][1]} for g in C.groups},
            "params": {"steps": C.steps, "checkpoints": C.ckpts, "net": "graph", "reward": "ar_pen", "lagrangian_reward": C.lag_reward, "gamma": 1.0,
                       "full_episode": True, "exit_action": "maskable only", "train_pool": POOL, "test_set": C.test_set, "data": DATA, "eps_steps_dqn": EPS_STEPS,
-                      "lagrangian": C.lag, "ppo_params": C.ppo_params, "sweep": C.sweep, "per_gpu": C.per_gpu, "gpu_limit_pct": GPU_LIMIT, "gpu_of": GPU_OF},
+                      "lagrangian": C.lag, "ppo_params": C.ppo_params, "ppo_params_by": C.ppo_params_by, "sweep": C.sweep, "per_gpu": C.per_gpu, "gpu_limit_pct": GPU_LIMIT, "gpu_of": GPU_OF, "no_mps": not C.mps},
            "runs": runs, "references": []}
     tmp = C.log_dir / "manifest.json.tmp"
     tmp.write_text(json.dumps(man, indent=2, ensure_ascii=False))
@@ -268,7 +283,7 @@ class Supervisor:
     def __init__(self, C, L):
         self.C, self.L = C, L
         self.active = {}                     # label -> dict(proc, fh, gpu, started, cpu, cpu_t, inject_done)
-        self.samples = {g: deque() for g in GPU_OF.values()}   # (time, util)
+        self.samples = {g: deque() for g in set(GPU_OF.values())}   # (time, util)
         self.last_start = {}
         self.last_alert = {}
         self.peak = {}                       # gpu -> (max 60 s mean util, max mem %)
@@ -468,7 +483,8 @@ def check_run(C, r, exp_id, log: Path):
             if not ok:
                 probs.append(f"Lagrangian 参数 {k}={got!r}（应为 {v!r}）")
     probs += [f"results.json {k}={res.get(k)!r}（应为 {v!r}）" for k, v in r["params"].items()
-              if r["learner"] == "ppo" and (k in C.ppo_params or (C.sweep and k == C.sweep[0])) and res.get(k) != v]
+              if r["learner"] == "ppo" and (k in C.ppo_params or k in C.ppo_params_by.get(r["strategy"], {})
+                                            or (C.sweep and k == C.sweep[0])) and res.get(k) != v]
     if r["learner"] != "ppo" and tr.get("eps_steps") != EPS_STEPS:
         probs.append(f"eps_steps={tr.get('eps_steps')}（应为 {EPS_STEPS}）")
     if not list(d.glob("model_*")):
@@ -582,7 +598,7 @@ def run_groups(C, L, resume, sup_ref):
             L.event("group_start", f"=== {gid}（{strategy}、种子 {seed}）：{len(runs)} 个 run，每卡最多 {C.per_gpu} 个 ===", group=gid)
             L.mail(f"{gid} 开始（{strategy}，种子 {seed}）", [
                 f"{gid}：{strategy} × 3 场景 × PPO / DQN / DDQN，种子 {seed}，{len(runs)} 个 run。",
-                f"每卡最多 {C.per_gpu} 个（EQ→GPU0、GT→GPU1、LT→GPU2），启动间隔 {C.stagger} 秒，GPU 利用率或显存 ≥ {GPU_LIMIT:g}% 时不启动新 run。",
+                f"每卡最多 {C.per_gpu} 个（{'、'.join(f'{s.upper()}→GPU{g}' for s, g in GPU_OF.items())}），启动间隔 {C.stagger} 秒，GPU 利用率或显存 ≥ {GPU_LIMIT:g}% 时不启动新 run。",
                 f"步数 {C.steps:,}，checkpoint {', '.join(f'{c:,}' for c in C.ckpts)}；ar_pen 奖励（不乘 M），EXIT 仅 Maskable。"])
             sup.drive(runs)
             failed = [r for r in plan_runs(C, gid) if L.state["runs"].get(r["label"], {}).get("status") != "ok"]
@@ -623,6 +639,9 @@ def main():
     ap.add_argument("--test-set", default=None, help="v6.0.4: fixed test set, e.g. data/testset_v6.0.4/{scen}.json")
     ap.add_argument("--learners", default=",".join(LEARNERS), help="v6.0.0.1: comma-separated subset of ppo,dqn,ddqn")
     ap.add_argument("--ppo-params", default="", help="v6.0.0.1: extra PPO flags, e.g. target_kl=0.02 or n_epochs=4")
+    ap.add_argument("--ppo-params-by", default="", help="v7.0.0: PPO flags of one strategy only, e.g. maskable:n_epochs=6")
+    ap.add_argument("--gpus", type=int, default=3, choices=[1, 3],
+                    help="v7.0.0: 1 = single-GPU host, every scenario on GPU 0 (--per-gpu is then the total concurrency)")
     ap.add_argument("--lag-reward", default="ar_pen", choices=["ar_pen", "ar_obj"],
                     help="v6.0.1-lagrangian: reward of the Lagrangian runs (ar_obj = standard Lagrangian, objective AR_obj)")
     ap.add_argument("--lag-target", type=float, default=0.0, help="v6.0.1-lagrangian: cost limit d of the Lagrangian runs")
@@ -635,6 +654,8 @@ def main():
     if not a.smoke and not a.groups:
         sys.exit("--groups is required")
     C = Cfg(a)
+    if C.gpus == 1:
+        GPU_OF.update({s: 0 for s in SCENARIOS})
     os.environ["RESULTS_SPACE"] = C.space            # before shared.paths is imported (new_exp_id, results_dir)
     if C.log_dir.exists() and (C.log_dir / "state.json").exists() and not a.resume:
         sys.exit(f"logs/{C.batch}/ already has a state.json: use --resume, or a new batch name")
