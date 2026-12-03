@@ -1,9 +1,9 @@
 # 交接：时延感知 Masking + PPO 三目标实验（新机器 alex66 上继续）
 
-请永远用中文回答。工作区 ~/projects/my_code，分支 exp/latency-rl（提交 985e7a2）。Python：.venv/bin/python。
+请永远用中文回答。工作区 ~/projects/my_code，分支 alex-4080（原 exp/latency-rl，已改名，远程旧分支已删除）。Python：.venv/bin/python。
 机器：Ubuntu 24.04，i9-13900KF 32 线程，125 GB 内存，RTX 4080。用户 alex（sudo 免密）。
 注意：本机无法直连 download-r2.pytorch.org（torch wheel 是从 Windows 机器拷来的，放在 ~/wheels）；
-本机没有 GitHub 密钥，origin 已指向 git@github.com:Wk-P/I2R.my_code.git，push 前需要用户配置密钥。
+GitHub 密钥已配置：~/.ssh/id_ed25519_github（~/.ssh/config 指定给 github.com），origin = git@github.com:Wk-P/I2R.my_code.git，可直接 push。
 本机 Tailscale：alex 自己的独立实例（systemd --user 服务 tailscaled-alex，节点 alex-4080，100.92.189.56），
 操作时用 `tailscale --socket=$HOME/.tailscale/tailscaled.sock ...`；系统自带 tailscaled 是别人的，不要动。
 
