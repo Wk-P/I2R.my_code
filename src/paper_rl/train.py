@@ -78,7 +78,7 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
                 gae_lambda: float | None = None, lr: float | None = None, ent_coef: float | None = None,
                 glob_std: bool = False, separate: bool = False, pair_head: bool = False, group_k: int = 0,
                 plan: bool = False, plan_decay: bool = False, glob3: bool = False, eps_frac: float | None = None,
-                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None):
+                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None, lat_in: bool = False):
     if learner == "ppo":
         kw = dict(policy="MlpPolicy", env=env, learning_rate=C.PPO_LR if lr is None else lr, n_steps=C.PPO_N_STEPS,
                   batch_size=C.PPO_BATCH_SIZE, n_epochs=C.PPO_N_EPOCHS if n_epochs is None else n_epochs, target_kl=target_kl, gamma=C.PPO_GAMMA if gamma is None else gamma,
@@ -91,7 +91,7 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
             from paper_rl.graph_policy import GraphMaskablePolicy
             kw.update(policy=GraphMaskablePolicy, policy_kwargs=dict(n_ecu=n, n_svc=m, glob_std=glob_std, separate=separate, pair_head=pair_head, plan=plan, plan_decay=plan_decay, glob3=glob3,
                                                                   lam_in=mech == "lagrange", mask_logits=mech == "mask",
-                                                                  feas_in=True))
+                                                                  feas_in=True, lat_in=lat_in))
         if mech == "mask" and group_k:                 # v4.4.11: same-instance groups, instance-wise baseline
             from paper_rl.group_ppo import GroupMaskablePPO
             return GroupMaskablePPO(group_k=group_k, group_seed=seed, **kw)
@@ -325,9 +325,9 @@ def val_summary(ev: list[dict]) -> dict:
 # ── evaluation ──────────────────────────────────────────────────────────────
 def evaluate(model, test, mech: str, reward: str, lam: float, learner: str, obs_mode: str = "base",
              full_episode: bool = False, exit_action: bool = False, action_mode: str = "ecu",
-             order: str = "desc", order_seed: int = 0, lam_max: float = C.LAMBDA_MAX) -> list[dict]:
+             order: str = "desc", order_seed: int = 0, lam_max: float = C.LAMBDA_MAX, lat: dict | None = None) -> list[dict]:
     env = PlacementEnv(test, mech, reward, lam=lam, obs_mode=obs_mode, full_episode=full_episode, order=order, order_seed=order_seed,
-                       exit_action=exit_action, action_mode=action_mode, lam_max=lam_max)
+                       exit_action=exit_action, action_mode=action_mode, lam_max=lam_max, **(lat or {}))
     out = []
     for k in range(len(test)):
         env.use_instance(k)
@@ -342,7 +342,7 @@ def evaluate(model, test, mech: str, reward: str, lam: float, learner: str, obs_
         out.append({"ar": info["ar"], "ar_obj": info["ar_obj"], "ar_star": info["ar_star"], "success": info["valid_placed"] == env.M,
                     "valid_placed": info["valid_placed"], "cap_v": info["capacity_violations"],
                     "conf_v": info["conflict_violations"], "dead_end": info["dead_end"], "exited": info["exited"],
-                    "ecus_used": info["ecus_used"]})
+                    "ecus_used": info["ecus_used"], "d_km": info["d_km"]})
     return out
 
 
@@ -512,6 +512,10 @@ def main():
                     help="DQN / DDQN: epsilon falls from 1 to 0 over this many steps (default: DQN_EXPLORATION_FRACTION of --steps)")
     ap.add_argument("--lambda-lr", type=float, default=C.LAMBDA_LR, help="Lagrange dual step size eta (per update)")
     ap.add_argument("--seed", type=int, default=int(os.environ.get("TRAIN_SEED", "1")))
+    ap.add_argument("--objective", default=None, choices=["ar", "lat", "joint"],
+                    help="v7 utilisation / latency study (paper_rl.latency): success reward AR, 1 - D/D_cap or normalised J; "
+                         "adds the latency block to the observation. Needs --net graph, --reward ar_pen, --train-pool, --test-set")
+    ap.add_argument("--lat-scales", default=None, help="v7: scales.json of the calibration (default results/latency_ar_study/scales.json)")
     a = ap.parse_args()
 
     import torch
@@ -535,6 +539,12 @@ def main():
         test = json.loads((ROOT / a.test_set.format(scen=a.scen)).read_text())
         assert all(x.get("ar_star", 0) > 0 for x in test), "every test instance must have an ILP optimum"
     n, m = data["N"], data["M"]
+    lat_kw = lambda which: {}
+    if a.objective:                                     # v7: inputs seeded by (scenario, set, index in the pool / test set)
+        from paper_rl import latency as LAT
+        assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set and mech == "mask" and learner == "ppo",             "--objective: Mask PPO, --net graph, --reward ar_pen, --train-pool and --test-set"
+        lat_scale = LAT.load_scales(a.scen, a.lat_scales)
+        lat_kw = lambda which: dict(objective=a.objective, lat_scen=a.scen, lat_set=which, lat_scale=lat_scale)
     outdir = results_dir(a.scen, a.algo)
     exp_id = resolve_exp_id(outdir)
     run_dir = outdir / exp_id
@@ -544,7 +554,7 @@ def main():
         "schema": 1, "exp_id": exp_id, "batch": os.environ.get("RUN_BATCH"), "key": os.environ.get("RUN_KEY"),
         "role": os.environ.get("RUN_ROLE", "main"), "group": os.environ.get("RUN_GROUP") or None,
         "version": VERSION, "commit": git_commit(), "scenario": a.scen, "seed": a.seed, "algo": a.algo,
-        "learner": learner, "mechanism": mech, "net": a.net, "steps": a.steps,
+        "learner": learner, "mechanism": mech, "net": a.net, "steps": a.steps, "objective": a.objective,
         "params": {**({"lambda_max": lam_max_json(a.lambda_max)} if mech == "lagrange" else {}),
                    **json.loads(os.environ.get("RUN_PARAMS") or "{}")},
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"), "argv": sys.argv[1:]}, indent=2))
@@ -556,7 +566,7 @@ def main():
     venv = DummyVecEnv([functools.partial(
         lambda s: scale_reward(Monitor(PlacementEnv(train, mech, a.reward, lam=C.LAMBDA_INIT, rng_seed=s, obs_mode=a.obs, lam_max=a.lambda_max,
                                              full_episode=a.full_episode, exit_action=a.exit_action,
-                                             action_mode=a.action, order=a.order, order_seed=a.order_seed)), scale),
+                                             action_mode=a.action, order=a.order, order_seed=a.order_seed, **lat_kw("train"))), scale),
         a.seed * 1000 + k) for k in range(n_envs)])
     gamma = a.gamma if a.gamma is not None else (C.PPO_GAMMA if learner == "ppo" else C.DQN_GAMMA)
     resumed = None
@@ -568,7 +578,7 @@ def main():
     else:
         model = build_model(learner, mech, venv, a.seed, n, gamma, a.exit_action, m, a.action, a.net, a.device, a.gae_lambda, a.lr, a.ent_coef, a.glob_std, a.separate_critic, a.pair_head, a.group_k, a.plan, a.plan_decay, a.glob3,
                             None if a.eps_steps is None else min(1.0, a.eps_steps / a.steps), a.n_epochs, a.target_kl,
-                            json.loads(a.hp) if a.hp else None)
+                            json.loads(a.hp) if a.hp else None, lat_in=bool(a.objective))
     bc_info = None
     if a.bc:                                            # v4.4.2: behaviour cloning on ILP optima, then PPO
         assert learner == "ppo" and mech == "mask" and a.action == "ecu", "--bc: Mask PPO, ECU action only"
@@ -608,7 +618,7 @@ def main():
     if a.val_every:                                     # v6.1.0: intermediate validation for the tuner
         extra.append(val_callback(a.val_every, run_dir / "val_curve.jsonl", lambda mdl: evaluate(
             mdl, test, mech, a.reward, main_cb.lam if mech == "lagrange" else 0.0, learner, a.obs, a.full_episode,
-            a.exit_action, a.action, a.order, a.order_seed, a.lambda_max)))
+            a.exit_action, a.action, a.order, a.order_seed, a.lambda_max, lat_kw("test"))))
     if extra:
         from stable_baselines3.common.callbacks import CallbackList
         cb = CallbackList([main_cb, *extra])
@@ -620,7 +630,7 @@ def main():
     model.save(str(run_dir / f"model_{exp_id}_v{VERSION}-{a.reward}"))
 
     ev = evaluate(model, test, mech, a.reward, lam, learner, a.obs, a.full_episode, a.exit_action, a.action, a.order, a.order_seed,
-                  a.lambda_max)
+                  a.lambda_max, lat_kw("test"))
     sr = float(np.mean([e["success"] for e in ev]))
     ars = np.array([e["ar"] for e in ev])
     succ_ratio = [e["ar"] / e["ar_star"] for e in ev if e["success"] and e["ar_star"] > 0]
@@ -649,6 +659,9 @@ def main():
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,
             "n_epochs": C.PPO_N_EPOCHS if a.n_epochs is None else a.n_epochs, "target_kl": a.target_kl} if learner == "ppo" else {}),
         "hp": json.loads(a.hp) if a.hp else None, "val": val_summary(ev),
+        "objective": a.objective, "lat_scales": (a.lat_scales or "results/latency_ar_study/scales.json") if a.objective else None,
+        **({"lat_eval": {"d_km_successful": round(float(np.mean([e["d_km"] for e in ok])), 6) if ok else None}}
+           if a.objective else {}),
         "train_count": len(train), "test_count": len(test),
         "data": {"conflict_pair_prob": data["conflict_pair_prob"], "k_sets": data["k_sets"]},
         "ilp": {"ar": round(ilp_ar, 6)},

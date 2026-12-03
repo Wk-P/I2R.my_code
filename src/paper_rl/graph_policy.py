@@ -15,17 +15,17 @@ from __future__ import annotations
 
 from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
 
-from paper_rl.graph_net import GraphPolicyNet, decode_raw, raw_lambda, run_graphed
+from paper_rl.graph_net import GraphPolicyNet, decode_raw, raw_lambda, raw_latency, run_graphed
 
 
 class GraphMaskablePolicy(MaskableActorCriticPolicy):
     def __init__(self, observation_space, action_space, lr_schedule, n_ecu: int = 0, n_svc: int = 0,
                  d: int = 128, heads: int = 4, layers: int = 3, glob_std: bool = False, separate: bool = False,
                  pair_head: bool = False, plan: bool = False, plan_decay: bool = False, glob3: bool = False,
-                 lam_in: bool = False, mask_logits: bool = True, feas_in: bool = True, **kwargs):
+                 lam_in: bool = False, mask_logits: bool = True, feas_in: bool = True, lat_in: bool = False, **kwargs):
         self.n_ecu, self.n_svc = n_ecu, n_svc
         self.gkw = dict(d=d, heads=heads, layers=layers, glob_std=glob_std, pair_head=pair_head, plan=plan, plan_decay=plan_decay, glob3=glob3,
-                        lam_in=lam_in, feas_in=feas_in)
+                        lam_in=lam_in, feas_in=feas_in, **({"lat_in": True} if lat_in else {}))
         self.separate, self.mask_logits = separate, mask_logits
         assert not kwargs.pop("use_sde", False), "state-dependent exploration is for continuous actions"   # plain PPO passes it (v4.5.4)
         super().__init__(observation_space, action_space, lr_schedule, **kwargs)
@@ -48,9 +48,10 @@ class GraphMaskablePolicy(MaskableActorCriticPolicy):
         obs = obs.float()
         x = decode_raw(obs, self.n_ecu, self.n_svc)
         lam = raw_lambda(obs, self.n_ecu, self.n_svc) if self.gkw["lam_in"] else None
-        logits, value, _, _ = (self.gnet if self.mask_logits else self.gnet.scores)(*x, lam)
+        lat = raw_latency(obs, self.n_ecu, self.n_svc) if self.gkw.get("lat_in") else None
+        logits, value, _, _ = (self.gnet if self.mask_logits else self.gnet.scores)(*x, lam, lat)
         if self.separate:
-            value = self.vnet.scores(*x, lam)[1]
+            value = self.vnet.scores(*x, lam, lat)[1]
         return logits[:, :self.action_space.n], value.unsqueeze(-1)
 
     def _dist(self, logits, action_masks):

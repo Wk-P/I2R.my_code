@@ -137,13 +137,38 @@ def build(c, e, adj, assign, t, glob_std: bool = False, glob3: bool = False):
     return (glob, ecu, svc), rel, mask, ar
 
 
+def lat_features(feats, rel, e, assign, t, dbar, share):
+    """v7: add the latency block to build()'s output. dbar [B,M,N] = request-weighted mean distance of service k's clients
+    to ECU j / D_CAP, share [B,M] = k's share of all requests. Adds: global -- request-weighted distance so far
+    (sum over placed k of share_k dbar[k, n(k)]); ECU j -- dbar[current, j] and share_current * dbar[current, j] * M;
+    service k -- share_k * M; relation 4 (service k - ECU j, both directions) -- dbar[k, j] while k is unplaced."""
+    glob, ecu, svc = feats
+    B, M, N = dbar.shape
+    host = (assign.unsqueeze(-1) == torch.arange(N, device=e.device)).float()          # [B,M,N]
+    d_t = (share.unsqueeze(-1) * dbar * host).sum((1, 2))
+    tc = t.clamp(max=M - 1)
+    bi = torch.arange(B, device=e.device)
+    cur = dbar[bi, tc] * (t < M).float().unsqueeze(1)                                   # [B,N]
+    sh_cur = share[bi, tc] * (t < M).float()
+    unpl = (assign < 0).float().unsqueeze(-1)
+    glob = torch.cat([glob, d_t.unsqueeze(1)], 1)
+    ecu = torch.cat([ecu, cur.unsqueeze(-1), (sh_cur.unsqueeze(1) * cur * M).unsqueeze(-1)], -1)
+    svc = torch.cat([svc, (share * M).unsqueeze(-1)], -1)
+    L = 1 + N + M
+    r = torch.zeros(B, 1, L, L, device=e.device)
+    x = dbar * unpl
+    r[:, 0, 1 + N:, 1:1 + N] = x
+    r[:, 0, 1:1 + N, 1 + N:] = x.transpose(1, 2)
+    return (glob, ecu, svc), torch.cat([rel, r], 1)
+
+
 class Block(nn.Module):
-    def __init__(self, d: int, heads: int):
+    def __init__(self, d: int, heads: int, n_rel: int = N_REL):
         super().__init__()
         self.h, self.dk = heads, d // heads
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.qkv, self.o = nn.Linear(d, 3 * d), nn.Linear(d, d)
-        self.rel_w = nn.Parameter(torch.zeros(N_REL, heads))
+        self.rel_w = nn.Parameter(torch.zeros(n_rel, heads))
         self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
 
     def forward(self, x, rel):
@@ -192,8 +217,12 @@ class PlanEncoder(nn.Module):
 class GraphPolicyNet(nn.Module):
     def __init__(self, d: int = 128, heads: int = 4, layers: int = 3, glob_std: bool = False, pair_head: bool = False,
                  plan: bool = False, plan_decay: bool = False, glob3: bool = False, lam_in: bool = False,
-                 feas_in: bool = True):
+                 feas_in: bool = True, lat_in: bool = False):
         super().__init__()
+        # v7: lat_in -- the observation carries the latency block (paper_rl.graph_net.lat_features): +1 global, +2 ECU,
+        # +1 service input, +1 relation. lat_in=False builds exactly the network of v6 (old checkpoints load unchanged).
+        self.lat_in = lat_in
+        assert not (lat_in and plan), "lat_in: no plan encoder"
         # v6.0.1: feas_in=False (unconstrained) -- every constraint-derived input is zeroed: ECU "feasible for the
         # current service", svc "feasible ECUs / N" and "conflicts with other unplaced / M", and the relations
         # svc-svc conflict, svc conflicts with an ECU, svc fits an ECU; utilisation and the global AR are clipped at 1,
@@ -207,9 +236,10 @@ class GraphPolicyNet(nn.Module):
         assert plan or not plan_decay, "plan_decay needs plan"
         if plan:                                        # v4.4.12: global plan matrix from s_0
             self.plan_enc = PlanEncoder(d, heads, layers, glob_std)
-        self.inp = nn.ModuleList([nn.Linear((3 if glob3 else 5 if glob_std else 4) + lam_in, d), nn.Linear(6, d), nn.Linear(5, d)])
+        self.inp = nn.ModuleList([nn.Linear((3 if glob3 else 5 if glob_std else 4) + lam_in + lat_in, d),
+                                  nn.Linear(6 + 2 * lat_in, d), nn.Linear(5 + lat_in, d)])
         self.type_emb = nn.Parameter(torch.zeros(3, d))
-        self.blocks = nn.ModuleList([Block(d, heads) for _ in range(layers)])
+        self.blocks = nn.ModuleList([Block(d, heads, N_REL + lat_in) for _ in range(layers)])
         self.ln = nn.LayerNorm(d)
         if pair_head:                                   # v4.4.10: current-service x ECU pair scoring
             self.pair_mlp = nn.Sequential(nn.Linear(4 * d, d), nn.GELU(), nn.Linear(d, 1))
@@ -218,12 +248,12 @@ class GraphPolicyNet(nn.Module):
         self.exit_head = nn.Linear(d, 1)
         self.value_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 1))
 
-    def forward(self, c, e, adj, assign, t, lam=None):
+    def forward(self, c, e, adj, assign, t, lam=None, lat=None):
         """-> masked logits [B,N+1], value [B], mask [B,N+1], ar [B]"""
-        logits, value, mask, ar = self.scores(c, e, adj, assign, t, lam)
+        logits, value, mask, ar = self.scores(c, e, adj, assign, t, lam, lat)
         return logits.masked_fill(~mask, -1e9), value, mask, ar
 
-    def scores(self, c, e, adj, assign, t, lam=None):
+    def scores(self, c, e, adj, assign, t, lam=None, lat=None):
         """-> unmasked scores [B,N+1] (ECUs + EXIT; used as Q-values by graph DQN, v4.5.2), value [B], mask, ar.
         lam [B] (lambda / LAMBDA_MAX) is required iff the network was built with lam_in (v4.5.4)."""
         feats, rel, mask, ar = build(c, e, adj, assign, t, self.glob_std, self.glob3)
@@ -237,6 +267,9 @@ class GraphPolicyNet(nn.Module):
             svc = torch.cat([svc[..., :3], torch.zeros_like(svc[..., 3:])], -1)
             feats = (glob, ecu, svc)
             rel = torch.stack([torch.zeros_like(rel[:, 0]), rel[:, 1], torch.zeros_like(rel[:, 2]), torch.zeros_like(rel[:, 3])], 1)
+        if self.lat_in:
+            assert lat is not None, "lat_in network needs the latency block (raw_latency)"
+            feats, rel = lat_features(feats, rel, e, assign, t, *lat)
         if self.lam_in:
             assert lam is not None, "lam_in network needs lambda (Lagrange raw observation)"
             feats = (torch.cat([feats[0], lam.float().unsqueeze(1)], 1), *feats[1:])
@@ -292,3 +325,9 @@ def raw_lambda(obs, n: int, m: int):
     """v4.5.4: lambda / LAMBDA_MAX of a Lagrange raw observation [B] (the entry after t), None if absent."""
     k = n + 2 * m + m * m + 1
     return obs[:, k] if obs.shape[1] > k else None
+
+
+def raw_latency(obs, n: int, m: int):
+    """v7: (dbar [B,M,N], share [B,M]) from the last M*N + M entries of a raw observation with the latency block."""
+    k = obs.shape[1] - m * n - m
+    return obs[:, k:k + m * n].reshape(-1, m, n), obs[:, k + m * n:]

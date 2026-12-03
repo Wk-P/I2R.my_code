@@ -47,56 +47,19 @@ import numpy as np
 import pulp
 import scipy
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from paper_rl.latency import (SCEN_INDEX, SIM, input_seed, latency_coeffs, score,  # noqa: E402,F401
+                               simulate_inputs)
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCENARIOS = ("eq", "gt", "lt")
-SCEN_INDEX = {"lt": 0, "eq": 1, "gt": 2}              # order of the existing instance generators (seed offsets)
 TEST_FILE = ROOT / "data" / "testset_v6.0.4" / "{scen}.json"
 CALIB_FILE = ROOT / "data" / "valset_v6.1.0" / "{scen}.json"
 SCHEMES = ("AR-only", "Latency-only", "Combined")
 
-# ── simulation parameters (self-chosen; written to config.json and the report) ──────────────────────────────────
-SIM = {
-    "area_km": 20.0,                # square service area, side length (km): a metropolitan region
-    "regions": 10,                  # client regions U
-    "v_km_per_s": 2.0e5,            # propagation speed in optical fibre, ~2/3 c (km/s): 1 km = 5 us
-    "requests_per_instance": 10_000,  # expected total requests per instance (one observation window)
-    "zipf_s": 0.8,                  # service popularity ~ rank^-s, random rank order per instance
-    "region_weight_sigma": 0.5,     # region activity ~ LogNormal(0, sigma)
-    "affinity_sigma": 0.75,         # region-service affinity ~ LogNormal(0, sigma): different mixes per region
-    "seed_base": 1_200_000_000,     # input seed = base + set * 100_000_000 + scenario * 10_000_000 + instance id
-    "set_offset": {"test": 0, "calib": 1},
-}
 TOL_AR = 1e-6                       # tie-break tolerance on F (sum of utilisations) when holding AR at its optimum
 TOL_D = 1e-6                        # tie-break tolerance on D (km) when holding latency at its optimum
 TIME_LIMIT_S = 300.0                 # per MILP; a sub-problem stopped by it makes the result "not proven optimal"
-
-
-# ── inputs ────────────────────────────────────────────────────────────────────────────────────────────────────
-def input_seed(scen: str, which: str, idx: int) -> int:
-    return SIM["seed_base"] + SIM["set_offset"][which] * 100_000_000 + SCEN_INDEX[scen] * 10_000_000 + idx
-
-
-def simulate_inputs(N: int, M: int, seed: int) -> dict:
-    """Coordinates (km) of U client regions and N ECUs, uniform in the square; Euclidean distance d[u][n] as the
-    equivalent link length; Poisson request counts q[u][m] with mean Lambda * w_u * p_m * a_um (normalised)."""
-    rng = np.random.default_rng(seed)
-    U, A = SIM["regions"], SIM["area_km"]
-    reg = rng.uniform(0, A, size=(U, 2))
-    ecu = rng.uniform(0, A, size=(N, 2))
-    d = np.linalg.norm(reg[:, None, :] - ecu[None, :, :], axis=2)
-    pop = (1.0 + rng.permutation(M)) ** -SIM["zipf_s"]
-    w = rng.lognormal(0.0, SIM["region_weight_sigma"], size=U)
-    aff = rng.lognormal(0.0, SIM["affinity_sigma"], size=(U, M))
-    lam = w[:, None] * pop[None, :] * aff
-    lam *= SIM["requests_per_instance"] / lam.sum()
-    q = rng.poisson(lam)
-    return {"region_xy": reg.round(4).tolist(), "ecu_xy": ecu.round(4).tolist(), "d": d, "q": q}
-
-
-def latency_coeffs(d: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, int]:
-    """W[m][n] = sum_u q_um d_un / Q, so that D(x) = sum_mn W[m][n] x_mn (km)."""
-    Q = int(q.sum())
-    return (q.T @ d) / Q, Q
 
 
 # ── evaluation of a placement (independent of the MILP) ──────────────────────────────────────────────────────────
@@ -249,10 +212,6 @@ def solve_combined(mdl: Model, ev, scale: dict) -> dict:
             cands.append(ev(a))
     r = max(cands, key=lambda s: (score(s["AR"], s["D_km"], scale), s["AR"]))
     return dict(r, proven=_proven(mdl.statuses), n_milp=len(mdl.statuses))
-
-
-def score(ar: float, d_km: float, scale: dict) -> float:
-    return (ar - scale["ar_lo"]) / scale["s_ar"] - (d_km - scale["d_lo"]) / scale["s_d"]
 
 
 # ── one instance ─────────────────────────────────────────────────────────────────────────────────────────────────

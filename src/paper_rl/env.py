@@ -91,6 +91,7 @@ import gymnasium as gym
 import numpy as np
 
 from paper_rl import config as C
+from paper_rl import latency as LAT
 
 MECHANISMS = ("none", "mask", "lagrange", "repair")
 ORDERS = ("desc", "asc", "random")
@@ -114,7 +115,9 @@ OBS_MODES = ("base", "conflict", "feas", "raw")   # raw: v4.4.3, state for src/p
 REWARD_MODES = ("objective", "succ_first", "legacy", "ar", "ar_raw", "ar_pen", "directional", "ar_tel", "ar_obj")
 
 
-def obs_dim(n: int, m: int, obs_mode: str = "base", action_mode: str = "ecu") -> int:
+def obs_dim(n: int, m: int, obs_mode: str = "base", action_mode: str = "ecu", objective: str | None = None) -> int:
+    if objective is not None:                # v7: raw observation + latency block (mean distance M x N, request share M)
+        return obs_dim(n, m, obs_mode, action_mode) + m * n + m
     if action_mode == "joint":
         return 4 + 3 * n + 4 * m + m * n + 1
     if obs_mode == "raw":                    # caps N | demands M | conflict graph M*M | assignment+1 M | t
@@ -139,6 +142,18 @@ def objective_reward(d: float) -> float:
     return C.DIR_BETA * d
 
 
+_LAT_CACHE: dict = {}                                   # (scen, set, idx) -> (W, share); shared by every env in a process
+
+
+def _lat_inputs(inst: dict, scen: str, which: str, idx: int):
+    if "latency_inputs" in inst:
+        return LAT.instance_latency(inst, scen, which, idx)
+    key = (scen, which, idx)
+    if key not in _LAT_CACHE:
+        _LAT_CACHE[key] = LAT.instance_latency(inst, scen, which, idx)
+    return _LAT_CACHE[key]
+
+
 class PlacementEnv(gym.Env):
     metadata = {"render_modes": []}
 
@@ -146,8 +161,20 @@ class PlacementEnv(gym.Env):
                  reward_mode: str = "legacy", lam: float = 0.0, rng_seed: int | None = None,
                  obs_mode: str = "base", full_episode: bool = False, exit_action: bool = False,
                  action_mode: str = "ecu", order: str = "desc", order_seed: int = 0,
-                 lam_max: float = C.LAMBDA_MAX):
+                 lam_max: float = C.LAMBDA_MAX, objective: str | None = None, lat_scen: str | None = None,
+                 lat_set: str = "train", lat_scale: dict | None = None):
         super().__init__()
+        # v7 (utilisation / latency study): objective None = the original AR problem, unchanged. Otherwise "ar" | "lat" |
+        # "joint" (paper_rl.latency): every instance gets its multi-client inputs (seeded by lat_scen, lat_set and its
+        # index in `instances`, or inst["latency_inputs"]); the raw observation ends with the latency block
+        #   dbar[k, j] / D_CAP (M x N, placement order): request-weighted mean distance of service k's clients to ECU j,
+        #   share[k] (M): service k's share of all requests,
+        # identical for the three objectives; the ar_pen success branch AR becomes latency.success_reward (in [0, 1]),
+        # the failure branch -(1 - valid / M) is unchanged. Mask + EXIT as before.
+        assert objective is None or (objective in LAT.OBJECTIVES and obs_mode == "raw" and reward_mode == "ar_pen"
+                                     and action_mode == "ecu" and lat_scen is not None), "objective: raw obs, ar_pen, ECU action"
+        assert objective != "joint" or lat_scale is not None, "joint objective needs the calibration scale"
+        self.objective, self.lat_scen, self.lat_set, self.lat_scale = objective, lat_scen, lat_set, lat_scale
         # v4.4.7: order in which the services are presented -- desc / asc (demand, stable) or
         # random: one fixed permutation per instance, from its content and order_seed, so an
         # instance keeps the same order in training and evaluation regardless of the split.
@@ -184,7 +211,7 @@ class PlacementEnv(gym.Env):
         # structure-aware network reads it into its global token); every other raw observation is unchanged
         self.raw_lam = obs_mode == "raw" and mechanism == "lagrange"
         self.observation_space = gym.spaces.Box(-1.0, 1.0 if obs_mode != "raw" else 1e4,
-                                                (obs_dim(self.N, self.M, obs_mode, action_mode) + self.raw_lam,), np.float32)
+                                                (obs_dim(self.N, self.M, obs_mode, action_mode, objective) + self.raw_lam,), np.float32)
         self._pairs = np.triu_indices(self.M, k=1)       # (i, j), i < j, in placement order
 
     # ── setup ────────────────────────────────────────────────────────────────
@@ -224,6 +251,13 @@ class PlacementEnv(gym.Env):
         self._assign = np.zeros(self.M, dtype=np.float32)   # ECU + 1 of every placed service, updated on placement
         self.remaining = self.c.copy()
         self.hosted = [set() for _ in range(self.N)]       # every executed placement
+        self.d_legal = 0.0                                  # v7: request-weighted distance (km) of the legal placements
+        if self.objective is not None:
+            W, share = _lat_inputs(inst, self.lat_scen, self.lat_set, idx)
+            self.W = W[order]                               # placement order; D = sum_k W[k, n(k)]
+            sh = share[order]
+            dbar = np.divide(self.W, sh[:, None], out=np.zeros_like(self.W), where=sh[:, None] > 0)
+            self._lat_obs = np.concatenate([(dbar / LAT.D_CAP_KM).ravel(), sh]).astype(np.float32)
         self.t = 0
         self.placed = np.zeros(self.M, dtype=bool)
         self.legal_ru = 0.0
@@ -372,7 +406,8 @@ class PlacementEnv(gym.Env):
         # v5.0.0: the conflict graph is fixed within an episode (built in reset) and the assignment is kept up to date
         # in step(), instead of rebuilding both from partners / hosted on every call -- the same values
         lam = [self._lam_obs()] if self.raw_lam else []
-        return np.concatenate([self.c, self.e, self._adj_flat, self._assign, [self.t], lam]).astype(np.float32)
+        lat = self._lat_obs if self.objective is not None else []
+        return np.concatenate([self.c, self.e, self._adj_flat, self._assign, [self.t], lam, lat]).astype(np.float32)
 
     def _conflict_obs(self) -> np.ndarray:
         """v4.3.4: raw conflict graph among the services not yet placed, fixed length
@@ -392,6 +427,8 @@ class PlacementEnv(gym.Env):
         return -self.M * (1.0 - self.valid_placed / self.M)
 
     def _success_reward(self) -> float:
+        if self.objective is not None:                      # v7: AR, 1 - D / D_CAP or normalised J, all in [0, 1]
+            return LAT.success_reward(self.objective, self.ar, self.d_legal, self.lat_scale)
         if self.reward_mode in ("ar_raw", "ar_pen", "ar_tel"):
             return self.ar
         if self.reward_mode == "ar":
@@ -407,7 +444,7 @@ class PlacementEnv(gym.Env):
                 "cap_violated": cap_v, "conflict_violated": conf_v, "dead_end": self.dead_end, "exited": self.exited,
                 "ecus_used": len(self.legal_ecus), "inst_idx": self.inst_idx,
                 "viol_rate_ep": (self.cap_violations + self.conflict_violations) / self.M,
-                "cost_ep": self.cap_violations + self.conflict_violations}
+                "cost_ep": self.cap_violations + self.conflict_violations, "d_km": self.d_legal}
 
     def _tel(self, r: float, done: bool, ar0: float) -> float:
         """v4.4.9 ar_tel: map the ar_pen reward of a step to the redistributed one (identity otherwise)."""
@@ -458,6 +495,8 @@ class PlacementEnv(gym.Env):
             self.valid_placed += 1
             self.legal_ru += float(self.e[m] / self.c[a])
             self.legal_ecus.add(a)
+            if self.objective is not None:
+                self.d_legal += float(self.W[m, a])
         self.placed[m] = True
         self.t += 1
         done = self.t >= self.M
