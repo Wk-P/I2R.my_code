@@ -61,19 +61,11 @@ cd I2R.my_code
 | [src/scripts/queue_runner.py](src/scripts/queue_runner.py) | 串行任务队列：`add` / `list` / `resume` / `pause`，队列存放在 `logs/queue.json` |
 | [src/scripts/rerun_campaign.py](src/scripts/rerun_campaign.py) | 重跑一批里失败的 run |
 | [src/scripts/campaign_log.py](src/scripts/campaign_log.py) | 战役日志与事件记录 |
-| `app/` | 监控面板：FastAPI 后端加 Vue 前端，端口 8081 |
 
-启动面板前要先构建前端（需要 Node.js 18+）。改了前端代码之后，也要重新运行这条构建命令：
+**监控面板**是独立仓库 `my-code-panel`（本机在 `D:\projects\github\my-code-panel`，Linux 服务器在 `~/my-code-panel`），安装和部署见它的 README。
 
-```powershell
-.venv\Scripts\python.exe app\deploy.py
-```
-
-然后启动后端：
-
-```powershell
-.venv\Scripts\python.exe -m uvicorn app.backend.main:app --host 127.0.0.1 --port 8081
-```
+- 本机：面板以计划任务 `my-code-panel-agent` 的形式在登录后自动启动，地址 http://127.0.0.1:8081/ 。
+- 公网：Linux 服务器上的面板 https://my-code.knettf.com 每天 04:00 从本机拉取 `results/`、`logs/` 的新文件，不包括模型 zip；实时状态按需向本机查询。所以这台机器要保持开机、已登录、不睡眠。
 
 **邮件通知**：在仓库根目录建 `.env.email`（已被 git 忽略），格式见 [src/shared/notify.py](src/shared/notify.py) 开头的注释。没有这个文件就不发邮件。临时不想发邮件时，可以在命令前设 `NOTIFY_EMAIL_TO=`（Bash），或者 `$env:NOTIFY_EMAIL_TO=""`（PowerShell）。
 
@@ -86,7 +78,6 @@ cd I2R.my_code
 | `src/scripts/` | 战役驱动、队列、评估与诊断脚本；`selfcheck.py` 是环境自检 |
 | `data/` | 场景数据（`v4.3.1.4/` 等）、固定测试集 `testset_v6.0.4/`、验证集 `valset_v6.1.0/` |
 | `scenarios/` | 早期按场景和算法拆分的环境，供旧版本复现用 |
-| `app/` | 监控面板；`app/deploy.py` 用来构建前端 |
 | `deploy/` | Linux + Docker 的实验室部署（[deploy/README.md](deploy/README.md)） |
 | `docs/` | 设计和说明文档，中英两版 |
 | `version/` | 各版本的变更说明 |
