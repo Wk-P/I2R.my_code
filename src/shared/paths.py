@@ -104,7 +104,7 @@ def new_exp_id() -> str:
 
     One exp_id identifies one whole experiment *batch* — e.g. eq+gt+lt all
     launched together share the same id — not one per algo. The orchestrating
-    launch script (src/scripts/start_experiment.sh) calls this once and exports
+    launch script (the legacy start_experiment.sh, removed 2026-12-03) called this once and exported
     it as $EXP_ID; every scenario/algo process in that batch picks it up via
     resolve_exp_id() instead of minting its own.
     """

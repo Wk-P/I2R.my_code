@@ -952,7 +952,7 @@ def _match_scenario_algo(cmd: str, pid: int | None = None):
     live-progress display.
 
     Two invocation shapes are supported:
-      - the standard src/scripts/start_experiment.sh launcher, which always uses
+      - the legacy launcher (start_experiment.sh, removed 2026-12-03), which always used
         the absolute .../scenarios/<scenario>/<algo>/run_all.py form;
       - an ad-hoc `cd scenarios/<scenario> && python3 <algo>/run_all[_bc].py`
         invocation (e.g. a manually backgrounded comparison run), whose cmd
@@ -1004,7 +1004,7 @@ def get_progress():
 
         # Prefer the actually-running process's own stdout target (works no
         # matter how it was launched) over the log_sources.json pointer,
-        # which only gets updated by resume_scenario.sh/start_experiment.sh
+        # which was only updated by the removed legacy launchers
         # and otherwise goes stale — showing a previous run's log forever.
         live_log_path = _proc_stdout_log_path(proc["pid"]) if proc else None
         log_info = _tail_log_progress(live_log_path or log_sources.get(scenario, ""))
