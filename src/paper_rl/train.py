@@ -175,8 +175,30 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
             if mech == "lagrange":
                 self.training_env.env_method("set_lambda", self.lam)
 
+        def _on_rollout_start(self) -> None:
+            # once: the first rollout after the first PPO update -> how much the update moved the parameters
+            if getattr(self, "_p0", None) is not None:
+                import torch
+                with torch.no_grad():
+                    p1 = torch.cat([p.detach().flatten().cpu() for p in self.model.policy.parameters()])
+                print(f"  [first-update] parameters changed: |dtheta| = {float((p1 - self._p0).norm()):.4g} "
+                      f"(|theta| = {float(self._p0.norm()):.4g})", flush=True)
+                self._p0 = None
+
         def _on_rollout_end(self) -> None:
             """v5.0.3.7 (lam_window "rollout"): one update per PPO rollout from its episodes' mean cost."""
+            if not getattr(self, "_first_logged", False) and hasattr(self.model, "rollout_buffer"):
+                # once: the first PPO update happens right after this rollout; log its step and the rewards it uses
+                import torch
+                self._first_logged = True
+                r = np.asarray(self.model.rollout_buffer.rewards).ravel()
+                nz = r[r != 0]
+                print(f"  [first-update] at step {self.num_timesteps:,} (rollout {r.size:,} transitions): "
+                      f"nonzero rewards {nz.size:,}, positive {int((nz > 0).sum()):,}, negative {int((nz < 0).sum()):,}, "
+                      f"range [{nz.min() if nz.size else 0:.4f}, {nz.max() if nz.size else 0:.4f}], "
+                      f"mean of positive {float(nz[nz > 0].mean()) if (nz > 0).any() else 0:.4f}", flush=True)
+                with torch.no_grad():
+                    self._p0 = torch.cat([p.detach().flatten().cpu() for p in self.model.policy.parameters()]).clone()
             if mech == "lagrange" and lam_window == "rollout" and self._roll:
                 n = float(np.mean(self._roll))
                 self._step_lambda(n, n)

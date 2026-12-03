@@ -85,9 +85,13 @@ def ci(x: np.ndarray) -> tuple[float, float, float]:
     return m, m - h, m + h
 
 
-def exact_rows(scen: str, n: int) -> dict:
+SETS = {"test": ("testset_v6.0.4", "test", "test"),      # --set: instance file, input-seed set, exact-solution csv prefix
+        "val": ("valset_v6.1.0", "calib", "val")}        # val: exact solutions from src/scripts/latency_val_exact.py
+
+
+def exact_rows(scen: str, n: int, which: str = "test") -> dict:
     out = {}
-    with open(ROOT / "results" / "latency_ar_study" / f"test_{scen}.csv", encoding="utf-8") as fh:
+    with open(ROOT / "results" / "latency_ar_study" / f"{SETS[which][2]}_{scen}.csv", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
             if int(r["instance"]) < n:
                 out[(int(r["instance"]), r["scheme"])] = {"AR": float(r["AR"]), "D_km": float(r["D_km"]),
@@ -95,17 +99,17 @@ def exact_rows(scen: str, n: int) -> dict:
     return out
 
 
-def evaluate(runs: dict, n: int, device: str, out: Path) -> None:
+def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test") -> None:
     scales = json.loads(LAT.SCALES_FILE.read_text())
     rows, summ = [], []
     for scen, models in runs.items():
-        test = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())[:n]
-        ex = exact_rows(scen, n)
+        test = json.loads((ROOT / "data" / SETS[which][0] / f"{scen}.json").read_text())[:n]
+        ex = exact_rows(scen, n, which)
         sc = scales[scen]
         for obj, path in models.items():
             model = load_model(path, device)
             env = PlacementEnv(test, "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                               objective=obj, lat_scen=scen, lat_set="test", lat_scale=sc)
+                               objective=obj, lat_scen=scen, lat_set=SETS[which][1], lat_scale=sc)
             rollout(model, env, 0)                                     # warm-up (lazy init, CUDA graphs)
             for i in range(len(test)):
                 info, alloc, ms = rollout(model, env, i)
@@ -217,6 +221,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", required=True)
     ap.add_argument("--n-test", type=int, default=1000)
+    ap.add_argument("--set", default="test", choices=list(SETS), help="test (final) or val (validation, for step selection)")
     ap.add_argument("--out", default=str(ROOT / "results" / "latency_rl" / "eval"))
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--diagnostic", action="store_true")
@@ -229,7 +234,7 @@ def main() -> None:
     if a.diagnostic:
         diagnostic(runs, a.device, Path(a.out), a.diag_scen, a.diag_instance)
     else:
-        evaluate(runs, a.n_test, a.device, Path(a.out))
+        evaluate(runs, a.n_test, a.device, Path(a.out), a.set)
 
 
 if __name__ == "__main__":
