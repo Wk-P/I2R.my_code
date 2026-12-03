@@ -23,7 +23,7 @@ reported, the full L needs --size-kb / --rate-mbps.
 
 Exact solution. With the number of active ECUs fixed to k (sum_n y_n = k, active <=> hosts a service), AR = F(x)/k
 is linear, so every objective -- and every lexicographic tie-break -- is a MILP per k; the best over the feasible k
-is the optimum. Each MILP is solved by CBC (PuLP); a result is marked proven_optimal only if every one of its
+is the optimum. Each MILP is built with PuLP and solved by HiGHS (scipy.optimize.milp, MIP gap 0); a result is marked proven_optimal only if every one of its
 sub-problems ended Optimal or proven Infeasible.
 
     .venv\\Scripts\\python.exe src\\scripts\\latency_ar_study.py --n-test 1000 --n-calib 200
@@ -45,6 +45,7 @@ from pathlib import Path
 
 import numpy as np
 import pulp
+import scipy
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCENARIOS = ("eq", "gt", "lt")
@@ -67,6 +68,7 @@ SIM = {
 }
 TOL_AR = 1e-6                       # tie-break tolerance on F (sum of utilisations) when holding AR at its optimum
 TOL_D = 1e-6                        # tie-break tolerance on D (km) when holding latency at its optimum
+TIME_LIMIT_S = 300.0                 # per MILP; a sub-problem stopped by it makes the result "not proven optimal"
 
 
 # ── inputs ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -152,24 +154,51 @@ class Model:
             prob += pulp.lpSum(y[n] for n in range(N)) == k
         for f in extra:
             prob += f(x)
-        prob.solve(pulp.PULP_CBC_CMD(msg=False, threads=1, timeLimit=300))
-        # PuLP: prob.status -1 = CBC proved infeasibility (sol_status is then 0); sol_status 1 = proven optimal,
-        # 2 = integer feasible but not proven (time limit)
-        if prob.status == -1:
-            st = "Infeasible"
-        else:
-            st = {1: "Optimal", 2: "Feasible"}.get(prob.sol_status, "NoSolution")
-        self.raw.append((prob.status, prob.sol_status))
+        st, sol = _highs(prob)
+        self.raw.append(st)
         self.statuses.append(st)
         if st not in ("Optimal", "Feasible"):
             return None
-        return [next(n for n in range(N) if (x[m][n].value() or 0) > 0.5) for m in range(M)]
+        return [next(n for n in range(N) if sol[x[m][n].name] > 0.5) for m in range(M)]
 
     def F(self, x):
         return pulp.lpSum(self.e[m] / self.c[n] * x[m][n] for m in range(self.M) for n in range(self.N))
 
     def D(self, x):
         return pulp.lpSum(float(self.W[m][n]) * x[m][n] for m in range(self.M) for n in range(self.N))
+
+
+def _highs(prob: pulp.LpProblem) -> tuple[str, dict]:
+    """Solve a pure-binary PuLP model with HiGHS (scipy.optimize.milp), relative and absolute MIP gap 0.
+
+    Not CBC: the CBC 2.10.3 binary bundled with PuLP hangs in its root cut loop on some of these models, idle and
+    past its own time limit. Returns (status, {variable name: value}); status Optimal (proven), Feasible (time limit
+    with an incumbent), Infeasible (proven) or NoSolution."""
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import csr_matrix
+    vs = prob.variables()
+    col = {v.name: j for j, v in enumerate(vs)}
+    sign = -1.0 if prob.sense == pulp.LpMaximize else 1.0
+    cost = np.zeros(len(vs))
+    for v, a in prob.objective.items():
+        cost[col[v.name]] = sign * a
+    rows, cols, vals, lo, hi = [], [], [], [], []
+    for i, con in enumerate(prob.constraints.values()):
+        for v, a in con.items():
+            rows.append(i); cols.append(col[v.name]); vals.append(a)
+        rhs = -con.constant
+        lo.append(rhs if con.sense in (pulp.LpConstraintEQ, pulp.LpConstraintGE) else -np.inf)
+        hi.append(rhs if con.sense in (pulp.LpConstraintEQ, pulp.LpConstraintLE) else np.inf)
+    A = csr_matrix((vals, (rows, cols)), shape=(len(lo), len(vs)))
+    res = milp(cost, integrality=np.ones(len(vs)), bounds=Bounds(0, 1),
+               constraints=LinearConstraint(A, lo, hi),
+               options={"time_limit": TIME_LIMIT_S, "mip_rel_gap": 0.0, "disp": False})
+    # scipy milp status: 0 optimal, 1 time/iteration limit, 2 infeasible, 3 unbounded, 4 other
+    if res.status == 2:
+        return "Infeasible", {}
+    if res.x is None:
+        return "NoSolution", {}
+    return ("Optimal" if res.status == 0 else "Feasible"), {v.name: res.x[j] for j, v in enumerate(vs)}
 
 
 def _proven(statuses: list[str]) -> bool:
@@ -368,7 +397,7 @@ def main() -> None:
     v = SIM["v_km_per_s"]
     cfg = {"sim": SIM, "tol_ar": TOL_AR, "tol_d_km": TOL_D, "n_test": a.n_test, "n_calib": a.n_calib,
            "test_file": "data/testset_v6.0.4/{scen}.json", "calib_file": "data/valset_v6.1.0/{scen}.json",
-           "size_kb": a.size_kb, "rate_mbps": a.rate_mbps, "solver": f"CBC via PuLP {pulp.__version__}",
+           "size_kb": a.size_kb, "rate_mbps": a.rate_mbps, "solver": f"HiGHS via scipy {scipy.__version__} (model built with PuLP {pulp.__version__}), MIP gap 0, time limit {TIME_LIMIT_S} s per MILP",
            "python": platform.python_version(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     (out / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     scales = {}
