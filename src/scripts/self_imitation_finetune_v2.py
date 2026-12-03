@@ -1,7 +1,7 @@
 """self_imitation_finetune_v2.py — Expert Iteration v2: BC nudge + short RL
 recovery, to fix the collapse seen in v1 (src/scripts/self_imitation_finetune.py).
 
-v1 result (see version/v2.1.0.md): pure supervised BC on self-sampled
+v1 result (see docs/versions/v2.1.0.md): pure supervised BC on self-sampled
 successful trajectories pushed N=1 (deterministic) success_rate DOWN
 (0.425 -> 0.30 over 3 rounds) even though N=8 improved (0.525 -> 0.625).
 Diagnosis: pure -log_prob BC pulls the action distribution tightly onto a
@@ -25,7 +25,7 @@ Usage:
         --rounds 6 --n-samples 1024 --bc-epochs 3 --bc-lr 1e-4 --rl-steps 200000
 
 n-samples defaults to 1024, matching the best-of-N ceiling established in
-version/v2.0.0.md (N=1024 -> 95% success_rate on the test set) — sampling at
+docs/versions/v2.0.0.md (N=1024 -> 95% success_rate on the test set) — sampling at
 N=64 during data collection meant ~5/160 train scenarios never produced a
 successful trajectory at all and got silently skipped, and evaluation only
 checked N=1/N=8 instead of comparing against the N=1024 ceiling we already
@@ -153,7 +153,7 @@ def evaluate(model, label_n_pairs, progress_ctx=None):
     to write a tick to PROGRESS_DIR before each label (N=1/N=8/N=1024) so the
     dashboard shows *something* moving during a slow eval instead of one
     static blob for the whole phase. The N=1024 pass is by far the slowest
-    (avg ~90 attempts/scenario, see version/v2.0.0.md) and still won't have
+    (avg ~90 attempts/scenario, see docs/versions/v2.0.0.md) and still won't have
     sub-progress within itself — this only ticks between labels, not within
     one — but that's a big improvement over nothing."""
     def ppo_policy(obs, mask):
@@ -256,7 +256,7 @@ def main():
 
     # ── write results.json under a distinct pseudo-algo dir so it shows up
     # on the dashboard as its own row without overwriting lt/ppo_mask's
-    # canonical training-run summary (see version/v2.1.0.md "记录" ask).
+    # canonical training-run summary (see docs/versions/v2.1.0.md "记录" ask).
     ilp_cache_path = results_dir(C.OUTDIR.parent.name, "ilp") / "cf.json"
     ilp_ar = None
     try:

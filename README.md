@@ -79,8 +79,7 @@ cd I2R.my_code
 | `data/` | 场景数据（`v4.3.1.4/` 等）、固定测试集 `testset_v6.0.4/`、验证集 `valset_v6.1.0/` |
 | `scenarios/` | 早期按场景和算法拆分的环境，供旧版本复现用 |
 | `deploy/` | Linux + Docker 的实验室部署（[deploy/README.md](deploy/README.md)） |
-| `docs/` | 设计和说明文档，中英两版 |
-| `version/` | 各版本的变更说明 |
+| `docs/` | 设计和说明文档（中英两版）；`docs/versions/` 各版本变更说明；`docs/notes/` 研究笔记；`docs/HANDOFF_latency_rl.md` 时延实验交接 |
 | `results/`、`logs/` | 实验输出，不在 git 里 |
 
 ## Windows 注意事项

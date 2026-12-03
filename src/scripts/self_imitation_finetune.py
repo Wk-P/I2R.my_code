@@ -16,7 +16,7 @@ trajectories — the same mechanism the codebase already uses for ILP-expert
 BC warm-start, just fed self-generated data instead of ILP's.
 
 Two scenarios have no successful rollout at any N tried so far (see
-version/v2.0.0.md) — those contribute nothing here since there's no
+docs/versions/v2.0.0.md) — those contribute nothing here since there's no
 successful trajectory to imitate; this only helps the "needs many tries but
 CAN succeed" majority, not the genuinely-stuck minority.
 

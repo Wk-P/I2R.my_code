@@ -1,7 +1,7 @@
 # 版本历史索引
 
 统一管理所有 git tag 对应的改动记录。版本号唯一真源见
-[src/shared/version_config.py](../src/shared/version_config.py)::`CURRENT_VERSION`
+[src/shared/version_config.py](../../src/shared/version_config.py)::`CURRENT_VERSION`
 ——升级版本只改那一个文件，不在别处写死；这里只是历史变更记录，不是版本号来源。
 
 有独立详细文档（`version/vX.Y.Z.md`）的版本点文件名可跳转；只有 git tag
@@ -49,7 +49,7 @@
 
 ## 新建版本时的操作步骤
 
-1. 改 [src/shared/version_config.py](../src/shared/version_config.py) 的 `CURRENT_VERSION`。
+1. 改 [src/shared/version_config.py](../../src/shared/version_config.py) 的 `CURRENT_VERSION`。
 2. 写 `version/vX.Y.Z.md`（背景、改动、依据/实验结果、注意事项——参考 [v1.2.2.md](v1.2.2.md) 的格式），值得留档的版本才写；纯配置微调可以只打tag不写文档，但要把摘要补进这张表。
 3. 在这张表里加一行索引。
 4. `git add` + commit + `git tag -a vX.Y.Z -m "..."`。

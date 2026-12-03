@@ -9,8 +9,7 @@ logs
 archive
 notion
 papers
-thinkings
-techo
+docs/notes
 old-*
 data/**/.cache
 app/frontend/node_modules
