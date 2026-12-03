@@ -412,7 +412,30 @@ def git_commit() -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def _exit_on_break() -> None:
+    """Windows: the campaign driver stops a run with CTRL_BREAK_EVENT (shared.proc.request_stop) instead of
+    TerminateProcess, which on a run with CUDA work in flight can raise driver errors that take down the other runs
+    on the same GPU. Let the queued GPU work finish, then exit at once (exit code 143), so the CUDA context goes away
+    with nothing in flight. A run stuck inside a GPU call never gets here; the driver hard-kills it after a grace."""
+    import signal
+    if not hasattr(signal, "SIGBREAK"):
+        return
+
+    def on_break(sig, frm):
+        try:
+            import torch
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+        except Exception:
+            pass
+        print("[train] stopped by CTRL_BREAK", flush=True)
+        os._exit(143)
+
+    signal.signal(signal.SIGBREAK, on_break)
+
+
 def main():
+    _exit_on_break()
     ap = argparse.ArgumentParser()
     ap.add_argument("--scen", required=True, choices=["lt", "eq", "gt"])
     ap.add_argument("--algo", required=True, choices=ALGOS)

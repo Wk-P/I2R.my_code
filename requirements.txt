@@ -1,3 +1,5 @@
+# torch is the CUDA 12.8 build. pip: pip install -r requirements.txt; uv: add --index-strategy unsafe-best-match (or use uv sync)
+--extra-index-url https://download.pytorch.org/whl/cu128
 annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.13.0
@@ -28,6 +30,7 @@ packaging==26.0
 pandas==3.0.1
 pillow==12.1.1
 pip==24.0
+psutil==7.2.2
 pulp==3.3.0
 pydantic==2.13.4
 pydantic-core==2.46.4
@@ -42,10 +45,10 @@ six==1.17.0
 stable-baselines3==2.7.1
 starlette==1.0.0
 sympy==1.14.0
-torch==2.10.0+cpu
+torch==2.10.0+cu128
 typing-extensions==4.15.0
 typing-inspection==0.4.2
 uvicorn==0.47.0
-uvloop==0.22.1
+uvloop==0.22.1; sys_platform != 'win32'
 watchfiles==1.2.0
 websockets==16.0

@@ -1,0 +1,21 @@
+# Keep LF everywhere, including Windows checkouts (the same tree runs on Linux/WSL2).
+# Overrides core.autocrlf=true from Git for Windows' system config.
+* text=auto eol=lf
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.pt binary
+*.pth binary
+*.npz binary
+*.npy binary
+*.pkl binary

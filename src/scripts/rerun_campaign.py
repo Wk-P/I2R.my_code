@@ -66,13 +66,29 @@ def main():
         return
     import run_campaign as RC
     smoke = man["purpose"] == "smoke"
+    P = man["params"]
+    kv = lambda d: ",".join(f"{k}={v}" for k, v in (d or {}).items())
+    sw = P.get("sweep")
+    gpus = 1 if len(set((P.get("gpu_of") or {}).values())) == 1 else 3
     ns = argparse.Namespace(smoke=smoke, batch=a.batch, version=man["version"], groups=",".join(man["groups"]),
-                            per_gpu=man["params"]["per_gpu"], no_mps=False)
+                            per_gpu=P["per_gpu"], no_mps=bool(P.get("no_mps")), label=man.get("label"),
+                            test_set=P.get("test_set"), learners=",".join(l.lower() for l in man["RL_algorithm"]),
+                            ppo_params=kv(P.get("ppo_params")),
+                            ppo_params_by=",".join(f"{s}:{k}={v}" for s, d in (P.get("ppo_params_by") or {}).items() for k, v in d.items()),
+                            sweep=f"{sw[0]}={','.join(map(str, sw[1]))}" if sw else "",
+                            lag_reward=P.get("lagrangian_reward", "ar_pen"), lag_target=(P.get("lagrangian") or {}).get("lambda_target", 0.0),
+                            gpus=gpus, gpu_limit=P.get("gpu_limit_pct", RC.GPU_LIMIT),
+                            mem_budget=P["mem_budget_mb"] / 1024 if P.get("mem_budget_mb") else None,
+                            device_by=",".join(f"{l}:{d}" for l, d in (P.get("device_by") or {}).items()),
+                            cpu_slots=P.get("cpu_slots", 0), fill=bool(P.get("fill")))
     C = RC.Cfg(ns)
+    if gpus == 1:
+        RC.GPU_OF.update({s: 0 for s in RC.SCENARIOS})
     C.inject = {}
     os.environ["RESULTS_SPACE"] = C.space
     pid = state.get("driver_pid")
-    if pid and Path(f"/proc/{pid}").exists():
+    from shared import proc
+    if pid and proc.alive(pid):
         sys.exit(f"the driver of {a.batch} (pid {pid}) is still running")
     if RC.foreign_training():
         sys.exit("other paper_rl.train processes are running; wait (queue rule)")
