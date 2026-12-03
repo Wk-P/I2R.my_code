@@ -25,15 +25,17 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.15 /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Python environments first (cached unless requirements change). Same versions as the reference machine:
-# .venv     = CPU (panel, queue, reports, MLP) - requirements.txt pins torch==2.10.0+cpu (PyTorch CPU index)
+# .venv     = CPU (panel, queue, reports, MLP) - torch==2.10.0+cpu (PyTorch CPU index), the rest of requirements.txt
 # .venv-gpu = GPU (structure-aware network)   - torch 2.5.1 + CUDA 12.1 runtime, the rest of requirements.txt
+# requirements.txt pins the cu128 torch for dev hosts; here its torch line and index option are replaced.
 COPY requirements.txt pyproject.toml ./
+RUN grep -v -i -e '^torch==' -e '^--' requirements.txt > /tmp/req-notorch.txt
 RUN python3.12 -m venv .venv \
-    && .venv/bin/pip install --no-cache-dir -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+    && .venv/bin/pip install --no-cache-dir torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu \
+    && .venv/bin/pip install --no-cache-dir -r /tmp/req-notorch.txt
 RUN uv venv .venv-gpu --python /usr/bin/python3.12 \
     && uv pip install --python .venv-gpu/bin/python --no-cache torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121 \
-    && grep -v -i '^torch==' requirements.txt > /tmp/req-gpu.txt \
-    && uv pip install --python .venv-gpu/bin/python --no-cache -r /tmp/req-gpu.txt
+    && uv pip install --python .venv-gpu/bin/python --no-cache -r /tmp/req-notorch.txt
 
 # code, the built frontend, editable installs (no dependencies: they are above)
 COPY . .
