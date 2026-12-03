@@ -134,9 +134,7 @@ def tail(path: Path, n: int = 40) -> str:
 
 
 def pid_cpu_seconds(pid: int) -> float | None:
-    """utime + stime of a process (all threads), None if it is gone."""
-    try:
-        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
-    except (OSError, IndexError, ValueError):
-        return None
+    """user + system CPU seconds of a run (the process and its children: on Windows the venv launcher's child does
+    the work), None if it is gone."""
+    from shared import proc
+    return proc.cpu_seconds(pid)

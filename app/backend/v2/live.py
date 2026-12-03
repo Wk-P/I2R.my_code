@@ -12,18 +12,32 @@ import threading
 import time
 from pathlib import Path
 
+from shared import proc as sysproc      # read-only process / host helpers (Linux and Windows)
+
 from .data import LOGS, ROOT
 
-VENV = str(ROOT / ".venv")
+VENV = str(ROOT / ".venv").replace("\\", "/")
 
 
 # ── processes ─────────────────────────────────────────────────────────────────
 def _environ(pid: int) -> dict:
+    return sysproc.environ(pid)
+
+
+def _ps_rows() -> list[tuple[int, int | None, int, float, bool, str]]:
+    """(pid, core, elapsed s, lifetime cpu %, stopped, command line) of every process: ps on Linux, psutil on Windows."""
+    if sysproc.IS_WIN:
+        return [(r["pid"], r["core"], r["elapsed"], r["pcpu"], r["stopped"], r["cmd"]) for r in sysproc.list_procs()]
     try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-    except OSError:
-        return {}
-    return {k.decode(errors="ignore"): v.decode(errors="ignore") for k, _, v in (x.partition(b"=") for x in raw) if k}
+        out = subprocess.run(["ps", "-eo", "pid=,psr=,etimes=,pcpu=,stat=,args="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    rows = []
+    for line in out.splitlines():
+        f = line.split(None, 5)
+        if len(f) == 6:
+            rows.append((int(f[0]), int(f[1]), int(f[2]), float(f[3]), f[4].startswith("T"), f[5]))
+    return rows
 
 
 def _arg(tokens: list[str], flag: str) -> str | None:
@@ -40,27 +54,20 @@ def processes() -> list[dict]:
     with _ps_lock:
         if time.time() - _ps_cache["t"] < 3:
             return _ps_cache["v"]
-        try:
-            out = subprocess.run(["ps", "-eo", "pid=,psr=,etimes=,pcpu=,stat=,args="], capture_output=True, text=True, timeout=5).stdout
-        except (OSError, subprocess.SubprocessError):
-            out = ""
         procs = []
-        for line in out.splitlines():
-            f = line.split(None, 5)
-            if len(f) < 6 or not re.search(r"(?:^|/)python[\d.]*(?:\s|$)", f[5]):
+        root = os.path.normcase(str(ROOT))
+        for pid, core, elapsed, pcpu, stopped, cmd in _ps_rows():
+            if not re.search(r"(?:^|/)python[\d.]*(?:\.exe)?(?:\s|$)", cmd, re.I):
                 continue
-            pid, cmd = int(f[0]), f[5]
             if "multiprocessing" in cmd or "resource_tracker" in cmd:
                 continue
-            try:
-                cwd = os.readlink(f"/proc/{pid}/cwd")
-            except OSError:
-                cwd = ""
-            if VENV not in cmd and not cwd.startswith(str(ROOT)):
-                continue
+            if VENV not in cmd:
+                cwd = sysproc.cwd(pid) or ""
+                if not os.path.normcase(cwd).startswith(root):
+                    continue
             tok = cmd.split()
-            p = {"pid": pid, "core": int(f[1]), "elapsed_seconds": int(f[2]), "cpu_percent": float(f[3]),
-                 "frozen": f[4].startswith("T"), "cmd": cmd, "kind": "other"}
+            p = {"pid": pid, "core": core, "elapsed_seconds": elapsed, "cpu_percent": pcpu,
+                 "frozen": stopped if stopped is not None else sysproc.state(pid) == "T", "cmd": cmd, "kind": "other"}
             if "paper_rl.train" in cmd:
                 env = _environ(pid)
                 p.update(kind="train", exp_id=env.get("EXP_ID"), batch=env.get("RUN_BATCH") or None, key=env.get("RUN_KEY") or None,
@@ -93,19 +100,13 @@ def live_exp_ids() -> set[str]:
 def driver_alive(man: dict | None) -> bool:
     """docs/data_spec.md §3 rule 5: the manifest's driver_pid still runs a driver script."""
     pid = (man or {}).get("driver_pid")
-    try:
-        return bool(pid) and "src/scripts/run_" in Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-    except (OSError, ValueError):
-        return False
+    return bool(pid) and "src/scripts/run_" in sysproc.cmd(pid)
 
 
 def script_alive(man: dict | None) -> bool:
     """A non-training batch (docs/data_spec.md §6): its driver_pid still runs the manifest's script."""
     pid, script = (man or {}).get("driver_pid"), (man or {}).get("script")
-    try:
-        return bool(pid and script) and script in Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-    except (OSError, ValueError):
-        return False
+    return bool(pid and script) and script.replace("\\", "/") in sysproc.cmd(pid)
 
 
 _TRAIN = re.compile(r"\[train\] step=([\d,]+)/([\d,]+) \(\s*([\d.]+)%\)(.*)")
@@ -247,6 +248,9 @@ def gpus() -> list[dict]:
 
 
 def _meminfo() -> dict:
+    if sysproc.IS_WIN:
+        m = sysproc.memory()
+        return {"total": m["total"], "available": m["available"]}
     try:
         kv = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines())
         kb = lambda k: int(kv[k].split()[0]) * 1024
@@ -261,15 +265,11 @@ def system() -> dict:
     on = {pid: g["index"] for g in gs for pid in g["pids"]}
     for p in procs:
         p["gpu"] = on.get(p["pid"])
-    try:
-        l1, l5, l15 = os.getloadavg()
-    except OSError:
-        l1 = l5 = l15 = None
-    cpu_model = next((l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
-                      if l.startswith("model name")), None) if Path("/proc/cpuinfo").exists() else None
+    l1, l5, l15 = sysproc.loadavg()
+    cpu_model = sysproc.cpu_model()
     with _hist_lock:                                     # latest CPU sample of the sampler thread (rates need two samples)
         cpu = _hist[-1]["cpu"] if _hist else None
-    return {"hostname": os.uname().nodename, "cpu_model": cpu_model, "cpu_count": os.cpu_count(), "cpu": cpu,
+    return {"hostname": sysproc.hostname(), "cpu_model": cpu_model, "cpu_count": os.cpu_count(), "cpu": cpu,
             "rapl_domains": [_read(d / "name") for d in _rapl_domains()],
             "load_avg": {"1m": l1, "5m": l5, "15m": l15}, "memory": _meminfo(), "gpus": gs, "processes": procs}
 
@@ -287,7 +287,11 @@ def _read(p: Path) -> str | None:
         return None
 
 
-def _cpu_times() -> tuple[int, int] | None:
+def _cpu_times() -> tuple[float, float] | None:
+    if sysproc.IS_WIN:
+        import psutil
+        t = psutil.cpu_times()
+        return t.user + t.system + t.idle, t.idle
     line = (_read(Path("/proc/stat")) or "").splitlines()[0:1]
     if not line:
         return None
@@ -314,6 +318,8 @@ def cpu_sample() -> dict:
     if freqs:
         out["freq"] = round(sum(freqs) / len(freqs) / 1000)
         out["freq_max"] = round(int(_read(Path("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")) or 0) / 1000) or None
+    elif sysproc.IS_WIN:                                 # no cpufreq: psutil's estimate (no temperatures / RAPL on Windows)
+        out["freq"], out["freq_max"] = sysproc.cpu_freq_mhz()
     for h in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
         if _read(h / "name") == "coretemp":
             for lab in sorted(h.glob("temp*_label")):
@@ -378,11 +384,18 @@ def queue() -> dict:
         q = json.loads((LOGS / "queue.json").read_text())
     except (OSError, json.JSONDecodeError):
         q = {}
-    try:
-        runner = subprocess.run(["systemctl", "--user", "is-active", "my-code-queue.service"],
-                                capture_output=True, text=True, timeout=5).stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
-        runner = "unknown"
+    runner = "unknown"
+    if not sysproc.IS_WIN:
+        try:
+            runner = subprocess.run(["systemctl", "--user", "is-active", "my-code-queue.service"],
+                                    capture_output=True, text=True, timeout=5).stdout.strip() or "unknown"
+        except (OSError, subprocess.SubprocessError):
+            runner = "unknown"
+    if runner not in ("active", "inactive", "failed", "activating", "deactivating"):   # no systemd (Docker, Windows)
+        try:
+            runner = "active" if sysproc.find(r"queue_runner\.py run") else "inactive"
+        except Exception:
+            runner = "unknown"
     return {"paused": bool(q.get("paused")), "updated": q.get("updated"), "runner": runner,
             "items": [{k: it.get(k) for k in ("id", "status", "wait_for", "added", "started", "finished", "exit", "cmd")}
                       for it in q.get("items", [])]}

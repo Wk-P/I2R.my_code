@@ -7,6 +7,8 @@ progress.
 This module never imports or executes anything under scenarios/ or src/shared/ —
 it only reads files (results.json, PNGs, log files) and OS process state
 (ps, /proc, git). It cannot affect running or future training runs.
+One exception: src/shared/proc.py (psutil process / host helpers, so the panel
+also runs on Windows); only its read-only functions are used here.
 
 Serves:
   GET  /api/results                                  summary table (latest run per scenario/algo)
@@ -32,6 +34,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+
+from shared import proc as sysproc     # read-only process / host helpers (Linux and Windows)
 
 APP_DIR           = Path(__file__).parent
 PROJECT_ROOT      = APP_DIR.parent.parent
@@ -777,13 +781,7 @@ def _proc_stdout_log_path(pid: int) -> str | None:
     Returns None if fd 1 isn't a regular file (TTY, pipe, closed, or the
     process/permission lookup fails), so callers can fall back to the
     static log_sources.json pointer for historical/no-longer-running runs."""
-    try:
-        target = os.readlink(f"/proc/{pid}/fd/1")
-    except OSError:
-        return None
-    if not target.startswith("/") or not Path(target).is_file():
-        return None
-    return target
+    return sysproc.stdout_log(pid, PROJECT_ROOT / "logs")
 
 
 def _tail_log_progress(path_str: str) -> dict:
@@ -813,6 +811,9 @@ def _tail_log_progress(path_str: str) -> dict:
 def _ps_all() -> list[dict]:
     """Read-only process table lookup — never touches the processes themselves.
     Unfiltered; callers narrow down for their own purpose."""
+    if sysproc.IS_WIN:                          # no ps: psutil (core is not reported on Windows)
+        return [{"pid": r["pid"], "psr": r["core"], "etimes": r["elapsed"], "pcpu": r["pcpu"], "cmd": r["cmd"]}
+                for r in sysproc.list_procs()]
     out = subprocess.run(
         ["ps", "-eo", "pid,psr,etimes,pcpu,cmd", "--no-headers"],
         capture_output=True, text=True, timeout=5,
@@ -839,14 +840,16 @@ def _ps_snapshot() -> list[dict]:
     ]
 
 
-PROJECT_VENV_PYTHON_MARKER = str(PROJECT_ROOT / ".venv" / "bin")
+PROJECT_VENV_PYTHON_MARKER = (str(PROJECT_ROOT.resolve() / ".venv" / "Scripts").replace("\\", "/") if sysproc.IS_WIN
+                              else str(PROJECT_ROOT / ".venv" / "bin"))
 
 
 def _proc_cwd(pid: int) -> str | None:
-    try:
-        return str(Path(f"/proc/{pid}/cwd").resolve())
-    except OSError:
-        return None
+    return sysproc.cwd(pid)
+
+
+def _under_project(path: str | None) -> bool:
+    return bool(path) and os.path.normcase(path).startswith(os.path.normcase(str(PROJECT_ROOT.resolve())))
 
 
 # Human-readable English titles for the project's own long-lived infra
@@ -900,7 +903,7 @@ def _project_related_procs() -> list[dict]:
     for p in _ps_all():
         if p["cmd"].startswith("ps ") or " ps -eo" in p["cmd"]:
             continue  # don't report this endpoint's own `ps` subprocess
-        if not re.search(r"(?:^|/)python[\d.]*(?:\s|$)", p["cmd"]):
+        if not re.search(r"(?:^|/)python[\d.]*(?:\.exe)?(?:\s|$)", p["cmd"], re.I):
             continue  # cwd can match for a plain shell/editor helper too; require an actual python invocation
         if "multiprocessing" in p["cmd"] or "resource_tracker" in p["cmd"]:
             continue  # uvicorn --reload's own internal worker/tracker helpers, not a project script
@@ -908,7 +911,7 @@ def _project_related_procs() -> list[dict]:
         related = PROJECT_VENV_PYTHON_MARKER in p["cmd"]
         if not related:
             cwd = _proc_cwd(p["pid"])
-            related = bool(cwd and cwd.startswith(str(PROJECT_ROOT)))
+            related = _under_project(cwd)
         if not related:
             continue
         scenario, algo = _match_scenario_algo(p["cmd"], p["pid"])
@@ -938,11 +941,8 @@ def _project_related_procs() -> list[dict]:
 
 
 def _proc_state(pid: int) -> str | None:
-    """State letter from /proc/<pid>/stat (R, S, D, T = stopped by SIGSTOP, ...)."""
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except (OSError, IndexError):
-        return None
+    """State letter like ps (R, S, D, T = stopped by SIGSTOP / suspended, ...)."""
+    return sysproc.state(pid)
 
 
 def _match_scenario_algo(cmd: str, pid: int | None = None):
@@ -983,11 +983,10 @@ def _match_scenario_algo(cmd: str, pid: int | None = None):
     if not m or pid is None:
         return (None, None)
     algo, is_bc = m.group(1), m.group(2)
-    try:
-        cwd = Path(f"/proc/{pid}/cwd").resolve()
-    except OSError:
+    cwd = sysproc.cwd(pid)
+    if not cwd:
         return (None, None)
-    scenario = cwd.name
+    scenario = Path(cwd).name
     if scenario not in SCENARIOS:
         return (None, None)
     return (scenario, f"{algo}+bc" if is_bc else algo)
@@ -1072,21 +1071,18 @@ def _training_proc_info(pid: int) -> dict:
     owning batch (log directory) and training progress (log tail)."""
     info = {"exp_id": None, "seed": None, "variant": None, "batch": None, "paper_version": None, "progress_pct": None,
             "net": None, "device": None, "steps_per_sec": None, "steps_per_sec_avg": None}
-    try:
-        env = dict(kv.split(b"=", 1) for kv in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in kv)
-        info["exp_id"] = env.get(b"EXP_ID", b"").decode() or None
-        info["seed"] = env.get(b"TRAIN_SEED", b"").decode() or None
-        info["variant"] = env.get(b"REWARD_MODE", b"").decode() or None
-        info["paper_version"] = env.get(b"PAPER_VERSION", b"").decode() or None   # v5.0.0: label runs started outside logs/<batch>/
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        arg = lambda flag: cmd[cmd.index(flag) + 1].decode() if flag in cmd and cmd.index(flag) + 1 < len(cmd) else None
-        if b"paper_rl.train" in cmd:                       # v4.4.3: policy network and torch device
-            info["net"] = arg(b"--net") or "mlp"
-            dev = arg(b"--device") or "cpu"
-            gpu = env.get(b"CUDA_VISIBLE_DEVICES", b"").decode()
-            info["device"] = f"GPU {gpu}" if dev.startswith("cuda") and gpu else ("GPU" if dev.startswith("cuda") else "CPU")
-    except (OSError, ValueError):
-        pass
+    env = sysproc.environ(pid)
+    info["exp_id"] = env.get("EXP_ID") or None
+    info["seed"] = env.get("TRAIN_SEED") or None
+    info["variant"] = env.get("REWARD_MODE") or None
+    info["paper_version"] = env.get("PAPER_VERSION") or None   # v5.0.0: label runs started outside logs/<batch>/
+    cmd = sysproc.cmdline(pid)
+    arg = lambda flag: cmd[cmd.index(flag) + 1] if flag in cmd and cmd.index(flag) + 1 < len(cmd) else None
+    if "paper_rl.train" in cmd:                            # v4.4.3: policy network and torch device
+        info["net"] = arg("--net") or "mlp"
+        dev = arg("--device") or "cpu"
+        gpu = env.get("CUDA_VISIBLE_DEVICES", "")
+        info["device"] = f"GPU {gpu}" if dev.startswith("cuda") and gpu else ("GPU" if dev.startswith("cuda") else "CPU")
     log_path = _proc_stdout_log_path(pid)
     if log_path:
         lp = Path(log_path)
@@ -1122,10 +1118,7 @@ def get_system():
     for p in procs:
         if p.get("scenario") and p.get("algo"):
             p.update(_training_proc_info(p["pid"]))
-    try:
-        load1, load5, load15 = os.getloadavg()
-    except OSError:
-        load1 = load5 = load15 = None
+    load1, load5, load15 = sysproc.loadavg()
     gpus = _gpu_status()
     gpu_of = {pid: g["index"] for g in gpus for pid in g.pop("_pids", [])}
     for p in procs:
@@ -1271,6 +1264,8 @@ def _host_status() -> dict:
     """Machine-level hardware view (read-only, from /proc and /sys): CPU model / topology / clock /
     usage (overall and per logical core, since the previous poll) / package temperatures, memory
     and swap, the disk holding the project, uptime, kernel, NVIDIA driver."""
+    if sysproc.IS_WIN:
+        return _host_status_win()
     now = {}
     for line in _read("/proc/stat").splitlines():
         if line.startswith("cpu"):
@@ -1337,15 +1332,49 @@ def _host_status() -> dict:
     }
 
 
+def _host_status_win() -> dict:
+    """_host_status() for Windows, from psutil: same keys; sockets, package temperatures and the page-cache size
+    are not available there and come back empty."""
+    import psutil
+    import shutil
+
+    def times(t):
+        return (t.user + t.system + t.idle, t.idle)
+    now = {"cpu": times(psutil.cpu_times())}
+    now.update({f"cpu{m}": times(t) for m, t in enumerate(psutil.cpu_times(percpu=True))})
+    usage, per_core = None, []
+    if _CPU_PREV:
+        def pct(k):
+            if k not in _CPU_PREV or k not in now:
+                return None
+            dt, di = now[k][0] - _CPU_PREV[k][0], now[k][1] - _CPU_PREV[k][1]
+            return round(100.0 * (1 - di / dt), 1) if dt > 0 else None
+        usage = pct("cpu")
+        per_core = [pct(f"cpu{m}") for m in range(os.cpu_count() or 0)]
+    _CPU_PREV.clear()
+    _CPU_PREV.update(now)
+    cur, mx = sysproc.cpu_freq_mhz()
+    try:
+        du = shutil.disk_usage(PROJECT_ROOT)
+        disk = {"path": str(PROJECT_ROOT), "total": du.total, "used": du.used, "free": du.free}
+    except OSError:
+        disk = None
+    drv = _smi(["--query-gpu=driver_version", "--format=csv,noheader"]).strip().splitlines()
+    cuda = re.search(r"CUDA Version:\s*([\d.]+)", _smi([]))
+    return {
+        "hostname": sysproc.hostname(), "kernel": sysproc.kernel(), "uptime_seconds": sysproc.uptime_seconds(),
+        "cpu": {"model": sysproc.cpu_model(), "sockets": None, "cores": psutil.cpu_count(logical=False),
+                "threads": os.cpu_count(), "mhz_avg": cur, "mhz_max": mx, "usage": usage, "per_core": per_core, "temps": []},
+        "memory": sysproc.memory(),
+        "disk": disk,
+        "nvidia_driver": drv[0] if drv else None, "cuda": cuda[1] if cuda else None,
+    }
+
+
 def _driver_alive(manifest: dict) -> bool:
     """docs/data_spec.md §3: manifest v2 records the driver's pid; alive = that pid still runs a driver script."""
     pid = manifest.get("driver_pid")
-    if not pid:
-        return False
-    try:
-        return "src/scripts/run_" in Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-    except (OSError, ValueError):
-        return False
+    return bool(pid) and "src/scripts/run_" in sysproc.cmd(pid)
 
 
 def _live_exp_ids(procs: list[dict]) -> set[str]:
@@ -1357,13 +1386,9 @@ def _live_exp_ids(procs: list[dict]) -> set[str]:
     unrelated later campaign's process for the same scenario/algo."""
     exp_ids = set()
     for p in procs:
-        try:
-            env = Path(f"/proc/{p['pid']}/environ").read_bytes().split(b"\0")
-            for kv in env:
-                if kv.startswith(b"EXP_ID="):
-                    exp_ids.add(kv[7:].decode(errors="ignore"))
-        except OSError:
-            pass
+        eid = sysproc.environ(p["pid"]).get("EXP_ID")
+        if eid:
+            exp_ids.add(eid)
         log_path = _proc_stdout_log_path(p["pid"])
         m = LOG_EXP_ID_RE.search(Path(log_path).name) if log_path else None
         if m:
@@ -1556,15 +1581,7 @@ _eval_raw_cache: dict[str, tuple[float, dict]] = {}
 
 
 def _script_alive(script: str) -> bool:
-    for pd in Path("/proc").iterdir():
-        if not pd.name.isdigit():
-            continue
-        try:
-            if script.encode() in (pd / "cmdline").read_bytes():
-                return True
-        except OSError:
-            continue
-    return False
+    return bool(sysproc.find(re.escape(script.replace("\\", "/"))))
 
 
 def _eval_raw_summary(manifest: dict) -> dict:
@@ -1838,16 +1855,17 @@ def get_queue():
         q = json.loads(QUEUE_PATH.read_text())
     except (OSError, json.JSONDecodeError):
         q = {"items": [], "paused": False, "updated": None}
-    try:
-        active = subprocess.run(["systemctl", "--user", "is-active", "my-code-queue.service"],
-                                capture_output=True, text=True, timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        active = ""
-    if active not in ("active", "inactive", "failed", "activating", "deactivating"):   # v5.0.0: no systemd (Docker)
+    active = ""
+    if not sysproc.IS_WIN:
         try:
-            alive = subprocess.run(["pgrep", "-f", "queue_runner.py run"], capture_output=True, timeout=5).returncode == 0
-            active = "active" if alive else "inactive"
+            active = subprocess.run(["systemctl", "--user", "is-active", "my-code-queue.service"],
+                                    capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.SubprocessError):
+            active = ""
+    if active not in ("active", "inactive", "failed", "activating", "deactivating"):   # no systemd (Docker, Windows)
+        try:
+            active = "active" if sysproc.find(r"queue_runner\.py run") else "inactive"
+        except Exception:
             active = "unknown"
     return {"items": [{k: it.get(k) for k in ("id", "status", "wait_for", "added", "started", "finished", "exit", "log", "cmd")}
                       for it in q.get("items", [])],

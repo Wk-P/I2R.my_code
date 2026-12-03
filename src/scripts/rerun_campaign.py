@@ -87,7 +87,8 @@ def main():
     C.inject = {}
     os.environ["RESULTS_SPACE"] = C.space
     pid = state.get("driver_pid")
-    if pid and Path(f"/proc/{pid}").exists():
+    from shared import proc
+    if pid and proc.alive(pid):
         sys.exit(f"the driver of {a.batch} (pid {pid}) is still running")
     if RC.foreign_training():
         sys.exit("other paper_rl.train processes are running; wait (queue rule)")

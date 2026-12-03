@@ -20,17 +20,18 @@ The queue is managed from the command line only; the panel (app/backend /api/que
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
-import os
-import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from filelock import FileLock, Timeout
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+from shared import proc  # noqa: E402
+
 QUEUE = ROOT / "logs" / "queue.json"
 LOCK = ROOT / "logs" / "queue.lock"
 POLL = 60
@@ -60,29 +61,12 @@ def save(items: list[dict], paused: bool | None = None) -> None:
 
 
 def pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    stat = Path(f"/proc/{pid}/stat")
-    return stat.exists() and stat.read_text().split()[2] != "Z"
+    return proc.alive(pid)
 
 
 def proc_running(pattern: str) -> bool:
     """Any live process (other than this runner) whose command line matches `pattern`."""
-    rx, me = re.compile(pattern), os.getpid()
-    for d in Path("/proc").iterdir():
-        if not d.name.isdigit() or int(d.name) == me:
-            continue
-        try:
-            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
-        except OSError:
-            continue
-        if rx.search(cmd) and "queue_runner.py" not in cmd:
-            return True
-    return False
+    return any("queue_runner.py" not in r["cmd"] for r in proc.find(pattern))
 
 
 def mail(subject: str, body: str) -> None:
@@ -100,13 +84,13 @@ class locked:
     """Exclusive lock around every read-modify-write of queue.json (runner and CLI / panel alike)."""
 
     def __enter__(self):
-        self.fh = open(EDIT_LOCK, "w")
-        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        EDIT_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = FileLock(EDIT_LOCK)                  # flock on Linux, LockFileEx on Windows
+        self.lock.acquire()
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fh, fcntl.LOCK_UN)
-        self.fh.close()
+        self.lock.release()
 
 
 def update(item_id: str, **fields) -> dict:
@@ -135,12 +119,13 @@ def pick() -> dict | None:
 
 
 def run() -> None:
-    with open(LOCK, "w") as lk:
-        try:
-            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("[queue] another runner holds the lock; exiting", flush=True)
-            return
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lk = FileLock(LOCK).acquire(timeout=0)
+    except Timeout:
+        print("[queue] another runner holds the lock; exiting", flush=True)
+        return
+    with lk:
         print(f"[queue] runner started {now()}", flush=True)
         while True:
             cur = pick()
@@ -169,16 +154,16 @@ def run() -> None:
             log.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with open(log, "w") as fh:
-                    proc = subprocess.Popen(cur["cmd"], cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                            start_new_session=True)
+                    child = subprocess.Popen(cur["cmd"], cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                             **proc.detached_kwargs())
             except OSError as e:                # bad command: fail this item and stop, do not crash the runner
                 update(cur["id"], status="failed", finished=now(), exit=None, error=str(e))
                 mail(f"队列：{cur['id']} 无法启动，队列已停止", f"{cur['id']} 启动失败：{e}\n命令：{' '.join(cur['cmd'])}")
                 continue
-            update(cur["id"], status="running", pid=proc.pid, started=now())
-            print(f"[queue] {now()} start {cur['id']} pid={proc.pid}", flush=True)
-            mail(f"队列：开始 {cur['id']}", f"{cur['id']} 已开始（pid {proc.pid}）。\n命令：{' '.join(cur['cmd'])}\n日志：{cur['log']}")
-            ret = proc.wait()
+            update(cur["id"], status="running", pid=child.pid, started=now())
+            print(f"[queue] {now()} start {cur['id']} pid={child.pid}", flush=True)
+            mail(f"队列：开始 {cur['id']}", f"{cur['id']} 已开始（pid {child.pid}）。\n命令：{' '.join(cur['cmd'])}\n日志：{cur['log']}")
+            ret = child.wait()
             it = update(cur["id"], status="done" if ret == 0 else "failed", finished=now(), exit=ret)
             print(f"[queue] {now()} {it['id']} exited {ret}", flush=True)
             left = [x["id"] for x in load() if x["status"] == "queued"]

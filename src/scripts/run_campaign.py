@@ -48,7 +48,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src" / "scripts"))
-PY, PY_GPU = str(ROOT / ".venv" / "bin" / "python"), str(ROOT / ".venv-gpu" / "bin" / "python")
+from shared import proc  # noqa: E402
+
+# the old Linux server kept a separate CUDA venv (.venv-gpu); a single CUDA venv (.venv) is used where it is missing
+PY = proc.venv_python(ROOT, ".venv")
+PY_GPU = proc.venv_python(ROOT, ".venv-gpu") if (ROOT / ".venv-gpu").is_dir() else PY
 DATA, POOL = "v4.3.1.4", "results/sup_diag/{scen}.json"
 
 LEARNERS = ("ppo", "dqn", "ddqn")
@@ -102,7 +106,7 @@ class Cfg:
         self.results = ROOT / "results" / self.space
         self.log_dir = ROOT / "logs" / self.batch
         self.inject = dict(SMOKE_INJECT) if a.smoke else {}
-        self.mps = not a.no_mps
+        self.mps = not a.no_mps and not proc.IS_WIN      # CUDA MPS is Linux-only
         self.label = a.label
         self.test_set = a.test_set                        # v6.0.4: fixed test set (None: the seed's 400-instance split)
         self.learners = tuple(a.learners.split(","))      # v6.0.0.1: PPO-only batches
@@ -297,18 +301,13 @@ def mps_stop(L):
 
 
 def proc_mem_mb(pid):
-    """(VmRSS, VmHWM) of a process in MB, (None, None) once it is gone."""
-    try:
-        f = dict(ln.split(":", 1) for ln in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in ln)
-        return int(f["VmRSS"].split()[0]) / 1024, int(f["VmHWM"].split()[0]) / 1024
-    except (OSError, KeyError, ValueError):
-        return None, None
+    """(RSS, lifetime peak RSS) of a run (its whole process tree) in MB, (None, None) once it is gone."""
+    return proc.mem_mb(pid)
 
 
 def foreign_training():
     """Other paper_rl.train processes (not started by this driver) -- the campaign must not share the GPUs."""
-    out = subprocess.run(["pgrep", "-f", "-a", "paper_rl.train"], capture_output=True, text=True).stdout
-    return [ln for ln in out.splitlines() if ln.strip()]
+    return [f"{r['pid']} {r['cmd']}" for r in proc.find(r"paper_rl\.train")]
 
 
 # ── one group ────────────────────────────────────────────────────────────────
@@ -323,6 +322,17 @@ class Supervisor:
         self.last_alert = {}
         self.peak = {}                       # gpu -> (max 60 s mean util, max mem %)
         self.mem_peak = {}                   # learner -> highest VmHWM (MB) seen in this batch (memory gate)
+        if not hasattr(os, "wait4"):         # Windows: no wait4 to report the peak at exit, and the main loop stalls
+            import threading                 # for minutes while a finished run is re-evaluated -- sample on the side
+            threading.Thread(target=self._mem_sampler, daemon=True, name="mem-sampler").start()
+
+    def _mem_sampler(self):
+        while True:
+            try:
+                self.mem_sample()
+            except Exception:                # never let bookkeeping kill the driver
+                pass
+            time.sleep(5)
 
     # host memory bookkeeping (v7.0.0 memory gate)
     def mem_est(self, learner):
@@ -333,7 +343,7 @@ class Supervisor:
         return sum(max(a.get("rss", 0), self.mem_est(a["r"]["learner"])) for a in self.active.values())
 
     def mem_sample(self):
-        for a in self.active.values():
+        for a in list(self.active.values()):         # snapshot: the sampler thread runs beside the main loop
             rss, hwm = proc_mem_mb(a["proc"].pid)
             if rss is None:
                 continue
@@ -418,26 +428,34 @@ class Supervisor:
         elif C.mps:
             env.update(mps_env())
         fh = open(log, "w")
-        proc = subprocess.Popen(train_cmd(C, r), cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+        child = subprocess.Popen(train_cmd(C, r), cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, **proc.detached_kwargs())
         now = time.time()
-        self.active[r["label"]] = {"r": r, "proc": proc, "fh": fh, "gpu": g, "started": now, "cpu": 0.0, "cpu_t": now,
+        self.active[r["label"]] = {"r": r, "proc": child, "fh": fh, "gpu": g, "started": now, "cpu": 0.0, "cpu_t": now,
                                    "log": log, "exp_id": exp_id, "inject": C.inject.pop(r["label"], None), "reason": None}
         self.last_start["cpu" if cpu else g] = now
         st = L.run(r["label"])
-        st.update(status="running", exp_id=exp_id, pid=proc.pid, gpu=g, log=str(log.relative_to(ROOT)), started=time.strftime("%Y-%m-%d %H:%M:%S"))
+        st.update(status="running", exp_id=exp_id, pid=child.pid, gpu=g, log=str(log.relative_to(ROOT).as_posix()), started=time.strftime("%Y-%m-%d %H:%M:%S"))
         st["attempts"].append({"exp_id": exp_id, "started": st["started"]})
         L.save()
         write_manifest(C, L)
-        L.event("launch", f"{r['label']} exp_id={exp_id} pid={proc.pid} {'CPU' if cpu else f'GPU {g}'}{' MPS' if C.mps and not cpu else ''} (attempt {len(st['attempts'])})",
-                label=r["label"], exp_id=exp_id, pid=proc.pid, gpu=g, attempt=len(st["attempts"]))
+        L.event("launch", f"{r['label']} exp_id={exp_id} pid={child.pid} {'CPU' if cpu else f'GPU {g}'}{' MPS' if C.mps and not cpu else ''} (attempt {len(st['attempts'])})",
+                label=r["label"], exp_id=exp_id, pid=child.pid, gpu=g, attempt=len(st["attempts"]))
 
     def kill(self, a, why):
-        try:
-            os.killpg(a["proc"].pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        self.stop(a)
         a["reason"] = why
+
+    def stop(self, a):
+        """End a run. Windows: ask it to exit (it waits for its GPU work first, see proc.STOP_GRACE); watch()
+        hard-kills it if it is still there after the grace. Linux: kill it at once."""
+        if a.get("stop_at"):
+            return
+        if proc.request_stop(a["proc"].pid):
+            a["stop_at"] = time.time() + proc.STOP_GRACE
+        else:
+            proc.kill_tree(a["proc"].pid)
+            a["stop_at"] = time.time()
 
     def watch(self):
         """Poll the active runs once; returns the labels that ended (verified or failed)."""
@@ -448,13 +466,13 @@ class Supervisor:
             p = a["proc"]
             if a["inject"] and now - a["started"] > 30 and p.poll() is None:      # smoke: injected fault
                 if a["inject"] == "kill":
-                    self.L.event("inject", f"[smoke 故障注入] SIGKILL {label}", label=label)
-                    os.killpg(p.pid, signal.SIGKILL)
+                    self.L.event("inject", f"[smoke 故障注入] 终止 {label}", label=label)
+                    self.stop(a)
                 else:
                     self.L.event("inject", f"[smoke 故障注入] SIGSTOP {label}（模拟卡死）", label=label)
-                    os.killpg(p.pid, signal.SIGSTOP)
+                    proc.suspend_tree(p.pid)
                 a["inject"] = None
-            if p.returncode is None:                     # reap it ourselves: wait4 also gives the run's lifetime peak RSS
+            if p.returncode is None and hasattr(os, "wait4"):   # Linux: reap it ourselves, wait4 also gives the lifetime peak RSS
                 try:
                     wpid, status, ru = os.wait4(p.pid, os.WNOHANG)
                 except ChildProcessError:
@@ -464,6 +482,10 @@ class Supervisor:
                     a["hwm"] = max(a.get("hwm", 0), ru.ru_maxrss / 1024)
                     l = a["r"]["learner"]
                     self.mem_peak[l] = max(self.mem_peak.get(l, 0), a["hwm"])
+            if p.poll() is None and a.get("stop_at"):            # being stopped: no stall check, hard-kill after the grace
+                if now >= a["stop_at"]:
+                    proc.kill_tree(p.pid)
+                continue
             if p.poll() is None:
                 cpu = pid_cpu_seconds(p.pid)
                 if cpu is not None and cpu > a["cpu"] + 0.5:
@@ -530,8 +552,10 @@ class Supervisor:
             time.sleep(self.C.poll)
 
     def stop_all(self, why):
-        for label, a in list(self.active.items()):
-            self.kill(a, why)
+        items = list(self.active.items())
+        proc.stop_tree([a["proc"].pid for _, a in items])      # all at once, waits up to proc.STOP_GRACE
+        for label, a in items:
+            a["reason"] = why
             st = self.L.run(label)
             st.update(status="interrupted", problems=[why])
             self.L.event("interrupted", f"{label} 已终止：{why}", label=label)
@@ -836,8 +860,9 @@ def main():
         L.mail(f"驱动被终止（{signal.Signals(sig).name}）", ["正在运行的 run 已终止并记为 interrupted；",
                                                              f"继续：run_campaign.py --batch {C.batch} --version {C.version} --groups {','.join(C.groups)} --resume"])
         sys.exit(3)
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(s, on_signal)
+    for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):     # SIGHUP: Linux only; SIGBREAK: Windows Ctrl+Break
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
     t0 = time.time()
     try:
         ok = run_groups(C, L, a.resume, sup_ref)
