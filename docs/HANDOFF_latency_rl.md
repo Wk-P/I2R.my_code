@@ -31,8 +31,7 @@ GitHub 密钥已配置：~/.ssh/id_ed25519_github（~/.ssh/config 指定给 gith
 - src/paper_rl/env.py / graph_net.py / graph_policy.py / train.py：`--objective {ar,lat,joint}`，lat 特征。
 - src/scripts/latency_ar_study.py：精确解（已有结果在 results/latency_ar_study/，全部证明最优）。
 - src/scripts/latency_rl_check.py：手算 + env 与精确解一致性 + 奖励范围 + 观测形状。
-- src/scripts/latency_rl_runs.py：配对批量训练，写 results/<space>/runs_seed<s>.json。
-  注意：再次运行同一 space、同一 seed 会覆盖 runs_seed<s>.json（只含本次场景），需要时先备份再合并。
+- src/scripts/latency_rl_runs.py：配对批量训练，写 results/<space>/runs_seed<s>.json（每个 run 结束即合并写入）；自动启用 MPS（--no-mps 关）并维护面板 logs/<batch>/manifest.json；--resume-from <space> 从该空间的 runs_seed<s>.json 续训（--steps 为新增步数，--checkpoints 为累计步数）。
 - src/scripts/latency_rl_eval.py：`--runs ... --out ...`（汇总）、加 `--diagnostic`（诊断实例：只改请求分布）。
 - src/scripts/recheck_ar_star.py：ar_star 复核（已完成，见下）。
 

@@ -1,14 +1,30 @@
 #!/usr/bin/env python3
 """Train the three latency-study policies (Masking + PPO, objective ar / lat / joint) with paired settings.
 
-    .venv\\Scripts\\python.exe src\\scripts\\latency_rl_runs.py --steps 200000 --seeds 1 --space latency_rl_short
-    .venv\\Scripts\\python.exe src\\scripts\\latency_rl_runs.py --steps 5000000 --seeds 1,2,3 --space latency_rl --checkpoints 1000000,2000000
+    .venv/bin/python src/scripts/latency_rl_runs.py --steps 200000 --seeds 1 --space latency_rl_short
+    .venv/bin/python src/scripts/latency_rl_runs.py --steps 10000000 --seeds 1,2,3 --space latency_rl --parallel 9 \\
+        --label "时延 · 正式" --title "..." --checkpoints 1000000,2000000
 
 Per scenario and seed the three runs differ only in --objective: same training pool (results/sup_diag/<scen>.json,
 inputs seeded per pool index), seed, network, hyperparameters (the thesis' Mask-PPO: --n-epochs 6, gamma 1, full
 episode, EXIT) and number of steps. Runs go to results/<space>/<scen>/mask_ppo/<exp_id>/; the log of each run to
 results/<space>/logs/; results/<space>/runs_seed<s>.json maps scenario -> objective -> final model, for
-src/scripts/latency_rl_eval.py. --parallel runs at once (GPU).
+src/scripts/latency_rl_eval.py. It is updated as each run ends and merged with what is there, so a later call for
+other scenarios or an interrupted call keeps the finished runs. --parallel runs at once (GPU).
+
+CUDA MPS (on with --device cuda unless --no-mps): the daemon is started if it does not run yet, with the project's
+pipe directory logs/mps/pipe, and every run gets that directory in its environment. It is left running at the end.
+
+Continue training (--resume-from SPACE): every run loads the final model of the same seed, scenario and objective
+from results/SPACE/runs_seed<s>.json (weights, optimiser state, step count; train.py --resume) and trains --steps MORE
+steps; --checkpoints are total step counts (the step count goes on from the loaded model). Example, 10M -> 100M:
+
+    .venv/bin/python src/scripts/latency_rl_runs.py --resume-from latency_rl_probe10m --steps 90000000 --seeds 1,2,3 \
+        --space latency_rl_100m --parallel 9 --checkpoints 20000000,40000000,70000000
+
+Panel: each run gets EXP_ID / RUN_* in its environment and logs/<batch>/manifest.json (batch = --batch, default the
+space) lists every run with its status. A later call with the same batch adds its runs to the manifest; a run with
+the same seed, scenario and objective replaces the earlier entry.
 """
 from __future__ import annotations
 
@@ -21,9 +37,104 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+from shared.paths import new_exp_id  # noqa: E402
+
 PY = sys.executable
 BASE = ["--algo", "mask_ppo", "--net", "graph", "--reward", "ar_pen", "--gamma", "1.0", "--full-episode", "--exit-action",
         "--n-epochs", "6", "--train-pool", "results/sup_diag/{scen}.json", "--test-set", "data/testset_v6.0.4/{scen}.json"]
+VERSION = "7.0.0"
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def mps_env() -> dict:
+    d = ROOT / "logs" / "mps"
+    return {"CUDA_MPS_PIPE_DIRECTORY": str(d / "pipe"), "CUDA_MPS_LOG_DIRECTORY": str(d / "log")}
+
+
+def mps_start() -> dict:
+    """Start the MPS daemon unless it runs already; return the environment that makes a CUDA process use it."""
+    env = mps_env()
+    for v in env.values():
+        Path(v).mkdir(parents=True, exist_ok=True)
+    running = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "nvidia-cuda-mps"], capture_output=True).returncode == 0
+    if (Path(env["CUDA_MPS_PIPE_DIRECTORY"]) / "control").exists() and running:
+        print(f"mps: daemon already running (pipe {env['CUDA_MPS_PIPE_DIRECTORY']})", flush=True)
+    else:
+        subprocess.run(["nvidia-cuda-mps-control", "-d"], env={**os.environ, **env}, check=True)
+        print(f"mps: daemon started (pipe {env['CUDA_MPS_PIPE_DIRECTORY']})", flush=True)
+    return env
+
+
+def git_commit() -> str | None:
+    r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def write_json(path: Path, obj) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+class Manifest:
+    """logs/<batch>/manifest.json, in the schema the panel reads (as written by run_campaign.py)."""
+
+    def __init__(self, a, mps: bool):
+        self.dir = ROOT / "logs" / a.batch
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.dir / "manifest.json"
+        old = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        seeds = sorted({*old.get("seeds", []), *(int(s) for s in a.seeds.split(","))})
+        scens = list(dict.fromkeys([*old.get("scenarios", []), *a.scen.split(",")]))
+        objs = list(dict.fromkeys([*(old.get("params") or {}).get("objectives", []), *a.objectives.split(",")]))
+        params = {**(old.get("params") or {}), "steps": a.steps, "objectives": objs, "net": "graph", "reward": "ar_pen",
+                  "gamma": 1.0, "n_epochs": 6, "full_episode": True, "exit_action": "maskable",
+                  "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps}
+        if a.checkpoints:
+            params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
+        title = old.get("title") or {"zh": a.space, "en": a.space}
+        if a.title:
+            title = {"zh": a.title, "en": a.title_en or a.title}
+        self.m = {**old, "schema": 3, "batch": a.batch, "version": old.get("version") or f"{VERSION}-{a.space}",
+                  "purpose": old.get("purpose", "main"), "commit": git_commit(), "results_space": a.space,
+                  "driver_pid": os.getpid(), "driver_script": "src/scripts/latency_rl_runs.py",
+                  "created_at": old.get("created_at") or now(), "updated_at": now(), "title": title,
+                  "label": a.label or old.get("label") or a.space, "RL_algorithm": ["PPO"], "strategies": ["maskable"],
+                  "seeds": seeds, "scenarios": scens, "groups": {o: {"objective": o} for o in objs}, "params": params,
+                  "references": old.get("references", []), "runs": old.get("runs", [])}
+
+    def set_run(self, seed: int, scen: str, obj: str, exp_id: str, status: str, log: Path) -> None:
+        runs = [r for r in self.m["runs"] if not (r.get("seed") == seed and r.get("scenario") == scen
+                                                    and (r.get("params") or {}).get("objective") == obj)]
+        runs.append({"key": f"ppo_maskable_{obj}", "role": "main", "group": obj, "depends_on": [], "RL_algorithm": "PPO",
+                     "strategy": "maskable", "seed": seed, "scenario": scen, "params": {"objective": obj},
+                     "dir": "mask_ppo", "exp_id": exp_id, "status": status})
+        self.m["runs"] = runs
+        self.m["updated_at"] = now()
+        link = self.dir / f"{scen}_{obj}_{exp_id}.log"       # the panel looks for logs/<batch>/*<exp_id>*.log
+        if not link.is_symlink() and not link.exists():
+            link.symlink_to(log.resolve())
+        write_json(self.path, self.m)
+
+
+def final_model(log: Path) -> str | None:
+    line = [x for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if "saved -> " in x]
+    if not line:
+        return None
+    model = next(Path(line[-1].split("saved -> ")[1].strip()).glob("model_*"), None)
+    return str(model.resolve().relative_to(ROOT)).replace("\\", "/") if model else None
+
+
+def record_model(space: Path, seed: int, scen: str, obj: str, model: str) -> None:
+    """Merge one finished run into results/<space>/runs_seed<seed>.json."""
+    path = space / f"runs_seed{seed}.json"
+    runs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    runs.setdefault(scen, {})[obj] = model
+    write_json(path, runs)
 
 
 def main() -> None:
@@ -36,46 +147,87 @@ def main() -> None:
     ap.add_argument("--parallel", type=int, default=3)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--checkpoints", default=None)
+    ap.add_argument("--resume-from", default=None, metavar="SPACE",
+                    help="continue the final models listed in results/SPACE/runs_seed<s>.json; --steps = steps to add")
+    ap.add_argument("--no-mps", action="store_true", help="do not use CUDA MPS")
+    ap.add_argument("--batch", default=None, help="panel batch name (logs/<batch>/manifest.json); default the space")
+    ap.add_argument("--label", default=None, help="short panel label; kept from the manifest when omitted")
+    ap.add_argument("--title", default=None, help="panel title (zh); kept from the manifest when omitted")
+    ap.add_argument("--title-en", default=None)
     a = ap.parse_args()
+    a.batch = a.batch or a.space
     space = ROOT / "results" / a.space
     (space / "logs").mkdir(parents=True, exist_ok=True)
+    use_mps = a.device.startswith("cuda") and not a.no_mps
+    env = dict(os.environ, RESULTS_SPACE=a.space, NOTIFY_EMAIL_TO="", PYTHONUNBUFFERED="1", PAPER_VERSION=VERSION,
+               RUN_BATCH=a.batch, RUN_ROLE="main")
+    if use_mps:
+        env.update(mps_start())
+    else:
+        for k in mps_env():
+            env.pop(k, None)
     jobs = [(int(s), sc, o) for s in a.seeds.split(",") for sc in a.scen.split(",") for o in a.objectives.split(",")]
-    env = dict(os.environ, RESULTS_SPACE=a.space, NOTIFY_EMAIL_TO="", PYTHONUNBUFFERED="1")
-    running, done = [], []
+    resume = {}
+    if a.resume_from:
+        missing = []
+        for seed, scen, obj in jobs:
+            path = ROOT / "results" / a.resume_from / f"runs_seed{seed}.json"
+            model = (json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}).get(scen, {}).get(obj)
+            if model and any((ROOT / f"{model}{ext}").exists() for ext in ("", ".zip")):
+                resume[(seed, scen, obj)] = model
+            else:
+                missing.append(f"seed {seed} {scen} {obj}")
+        if missing:
+            sys.exit(f"--resume-from {a.resume_from}: no final model for " + ", ".join(missing))
+        if a.resume_from == a.space:
+            sys.exit("--resume-from must name another space than --space (runs_seed<s>.json would be overwritten)")
+    man = Manifest(a, use_mps)
+    if resume:
+        man.m["params"].update(resume_from=a.resume_from, steps_added=a.steps,
+                               resumed_models={f"s{k[0]}_{k[1]}_{k[2]}": v for k, v in resume.items()})
+
+    plan = {j: new_exp_id() for j in jobs}
+    for (seed, scen, obj), exp_id in plan.items():
+        man.set_run(seed, scen, obj, exp_id, "queued", space / "logs" / f"{scen}_{obj}_s{seed}.log")
+    running, failed = [], []
     t0 = time.time()
     while jobs or running:
         while jobs and len(running) < a.parallel:
-            seed, scen, obj = jobs.pop(0)
+            seed, scen, obj = job = jobs.pop(0)
+            exp_id = plan[job]
             log = space / "logs" / f"{scen}_{obj}_s{seed}.log"
             cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *[x.format(scen=scen) for x in BASE], "--objective", obj,
                    "--steps", str(a.steps), "--seed", str(seed), "--device", a.device]
             if a.checkpoints:
                 cmd += ["--checkpoints", a.checkpoints]
+            if job in resume:
+                cmd += ["--resume", resume[job]]
+            run_env = dict(env, EXP_ID=exp_id, TRAIN_SEED=str(seed), RUN_KEY=f"ppo_maskable_{obj}", RUN_GROUP=obj,
+                           RUN_PARAMS=json.dumps({"objective": obj}))
             fh = open(log, "w", encoding="utf-8")
-            running.append((subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT), fh, seed, scen, obj, log))
-            print(f"[{time.time() - t0:7.0f} s] start {scen} {obj} seed {seed}", flush=True)
+            running.append((subprocess.Popen(cmd, cwd=ROOT, env=run_env, stdout=fh, stderr=subprocess.STDOUT), fh,
+                            seed, scen, obj, log, exp_id))
+            man.set_run(seed, scen, obj, exp_id, "running", log)
+            print(f"[{time.time() - t0:7.0f} s] start {scen} {obj} seed {seed} exp_id {exp_id}", flush=True)
         time.sleep(5)
         for r in list(running):
-            if r[0].poll() is not None:
-                r[1].close()
-                running.remove(r)
-                done.append(r)
-                print(f"[{time.time() - t0:7.0f} s] end   {r[3]} {r[4]} seed {r[2]}: exit {r[0].returncode}", flush=True)
-    failed = [r for r in done if r[0].returncode != 0]
-    for seed in sorted({r[2] for r in done}):
-        runs = {}
-        for _, _, s, scen, obj, log in done:
-            if s != seed:
+            p, fh, seed, scen, obj, log, exp_id = r
+            if p.poll() is None:
                 continue
-            text = log.read_text(encoding="utf-8", errors="replace")
-            line = [x for x in text.splitlines() if "saved -> " in x]
-            if not line:
-                continue
-            d = Path(line[-1].split("saved -> ")[1].strip())
-            model = next(d.glob("model_*"))
-            runs.setdefault(scen, {})[obj] = str(model.relative_to(ROOT)).replace("\\", "/")
-        (space / f"runs_seed{seed}.json").write_text(json.dumps(runs, indent=2), encoding="utf-8")
-        print(f"runs_seed{seed}.json:", json.dumps(runs))
+            fh.close()
+            running.remove(r)
+            model = final_model(log) if p.returncode == 0 else None
+            if model:
+                record_model(space, seed, scen, obj, model)
+            else:
+                failed.append(r)
+            man.set_run(seed, scen, obj, exp_id, "done" if model else "failed", log)
+            print(f"[{time.time() - t0:7.0f} s] end   {scen} {obj} seed {seed}: exit {p.returncode}"
+                  f"{'' if model else ' (no model)'}", flush=True)
+    for seed in sorted({int(s) for s in a.seeds.split(",")}):
+        path = space / f"runs_seed{seed}.json"
+        if path.exists():
+            print(f"runs_seed{seed}.json:", json.dumps(json.loads(path.read_text(encoding="utf-8"))))
     print(f"done in {time.time() - t0:.0f} s, {len(failed)} failed", flush=True)
     sys.exit(1 if failed else 0)
 
