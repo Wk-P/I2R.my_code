@@ -116,7 +116,7 @@ class Manifest:
         self.m["runs"] = runs
         self.m["updated_at"] = now()
         link = self.dir / f"{scen}_{obj}_{exp_id}.log"       # the panel looks for logs/<batch>/*<exp_id>*.log
-        if not link.is_symlink() and not link.exists():
+        if log.exists() and not link.is_symlink():     # a queued run has no log yet: link it once it starts
             link.symlink_to(log.resolve())
         write_json(self.path, self.m)
 
