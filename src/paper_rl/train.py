@@ -114,7 +114,7 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
     if net == "graph":                                  # v4.5.2: structure-aware Q-network, same DQN settings
         assert action_mode == "ecu", "--net graph with DQN / DDQN: ECU action only"
         from paper_rl.graph_dqn import GraphDQNPolicy
-        kw.update(policy=GraphDQNPolicy, policy_kwargs=dict(n_ecu=n, n_svc=m, lam_in=mech == "lagrange", feas_in=True))
+        kw.update(policy=GraphDQNPolicy, policy_kwargs=dict(n_ecu=n, n_svc=m, lam_in=mech == "lagrange", feas_in=True, lat_in=lat_in))
         if mech == "mask":
             cls = MaskableDDQN if learner == "ddqn" else MaskableDQN
             return cls(mask_start=None, raw_dims=(n, m), exit_action=exit_action, **kw)
@@ -434,6 +434,11 @@ def git_commit() -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def git_branch() -> str | None:
+    b = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    return None if b in ("", "HEAD") else b
+
+
 def _exit_on_break() -> None:
     """Windows: the campaign driver stops a run with CTRL_BREAK_EVENT (shared.proc.request_stop) instead of
     TerminateProcess, which on a run with CUDA work in flight can raise driver errors that take down the other runs
@@ -564,7 +569,7 @@ def main():
     lat_kw = lambda which: {}
     if a.objective:                                     # v7: inputs seeded by (scenario, set, index in the pool / test set)
         from paper_rl import latency as LAT
-        assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set and mech == "mask" and learner == "ppo",             "--objective: Mask PPO, --net graph, --reward ar_pen, --train-pool and --test-set"
+        assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set,             "--objective: --net graph, --reward ar_pen, --train-pool and --test-set"
         lat_scale = LAT.load_scales(a.scen, a.lat_scales)
         lat_kw = lambda which: dict(objective=a.objective, lat_scen=a.scen, lat_set=which, lat_scale=lat_scale)
     outdir = results_dir(a.scen, a.algo)
@@ -575,7 +580,7 @@ def main():
     (run_dir / "run.json").write_text(json.dumps({
         "schema": 1, "exp_id": exp_id, "batch": os.environ.get("RUN_BATCH"), "key": os.environ.get("RUN_KEY"),
         "role": os.environ.get("RUN_ROLE", "main"), "group": os.environ.get("RUN_GROUP") or None,
-        "version": VERSION, "commit": git_commit(), "scenario": a.scen, "seed": a.seed, "algo": a.algo,
+        "version": VERSION, "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "seed": a.seed, "algo": a.algo,
         "learner": learner, "mechanism": mech, "net": a.net, "steps": a.steps, "objective": a.objective,
         "params": {**({"lambda_max": lam_max_json(a.lambda_max)} if mech == "lagrange" else {}),
                    **json.loads(os.environ.get("RUN_PARAMS") or "{}")},
@@ -625,7 +630,7 @@ def main():
     if mech == "lagrange" and a.lambda_cost == "greedy":   # v5.0.3.3: same settings as the training envs, own instance stream
         greedy_env = PlacementEnv(train, mech, a.reward, lam=C.LAMBDA_INIT, rng_seed=a.seed * 1000 + 999, obs_mode=a.obs,
                                   lam_max=a.lambda_max, full_episode=a.full_episode, exit_action=a.exit_action,
-                                  action_mode=a.action, order=a.order, order_seed=a.order_seed)
+                                  action_mode=a.action, order=a.order, order_seed=a.order_seed, **lat_kw("train"))
     cb = main_cb = make_callback(mech, start + a.steps, outdir, exp_id, start, a.lambda_max, a.lambda_update, a.lambda_lr,
                                  a.lambda_cost, greedy_env, a.lambda_eval_episodes,
                                  a.lambda_init, a.lambda_target, a.lambda_window)
@@ -673,7 +678,7 @@ def main():
 
     res = {
         "created_at": datetime.datetime.now().isoformat(), "exp_id": exp_id, "version": VERSION,
-        "commit": git_commit(), "scenario": a.scen, "N": n, "M": m, "algo": a.algo,
+        "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "N": n, "M": m, "algo": a.algo,
         "mechanism": mech, "learner": learner, "reward_mode": a.reward, "reward_norm": a.reward_norm, "obs": a.obs, "gamma": gamma, "full_episode": a.full_episode, "exit_action": a.exit_action, "action_mode": a.action, "seed": a.seed,
         "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed,
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,

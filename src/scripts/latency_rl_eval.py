@@ -13,7 +13,7 @@ deterministic episode per instance (argmax under the action mask, EXIT allowed o
 
 Writes into --out:
   per_instance.csv   scenario, objective, instance, completed (all services placed, no violation, no EXIT), exited,
-                     violated, AR, D_km, L_prop_us, J, objective value of the policy and of the exact solution of the
+                     violated (capacity_violated or privacy_violated: a conflict set on one ECU), AR, D_km, L_prop_us, J, objective value of the policy and of the exact solution of the
                      same objective, gap (exact - policy; AR in pp, latency as D in km, J), decision ms
   summary.csv / .md  per scenario and objective: completion / violation / EXIT rate over ALL instances; AR %, D km,
                      L_prop us, J, the gap to the exact solution of the same objective and its 95% interval over the
@@ -43,17 +43,35 @@ from paper_rl.env import PlacementEnv  # noqa: E402
 V = LAT.SIM["v_km_per_s"]
 
 
-def load_model(path: str, device: str):
-    from sb3_contrib import MaskablePPO
-    return MaskablePPO.load(str(ROOT / path), device=device)
+def load_model(path: str, device: str, algo: str = "mask_ppo"):
+    from paper_rl.train import model_class, split_algo
+    mech, learner = split_algo(algo)
+    return model_class(learner, mech).load(str(ROOT / path), device=device)
+
+
+def policy_env(insts: list, algo: str, path: str, **lat) -> PlacementEnv:
+    """The evaluation environment of a policy trained with `algo`, as train.py builds it: EXIT with Masking only;
+    Lagrangian with the run's final lambda (results.json next to the model) and its lambda_max."""
+    from paper_rl.train import split_algo
+    mech, _ = split_algo(algo)
+    kw = {}
+    if mech == "lagrange":
+        res = json.loads((ROOT / path).parent.joinpath("results.json").read_text())["training"]
+        lm = res.get("lambda_max")
+        kw = {"lam": float(res["final_lambda"]), "lam_max": float("inf") if lm in (None, "none") else float(lm)}
+    return PlacementEnv(insts, mech, "ar_pen", obs_mode="raw", full_episode=True, exit_action=mech == "mask", **kw, **lat)
 
 
 def rollout(model, env, idx: int) -> tuple[dict, list[int], float]:
     env.use_instance(idx)
     obs, _ = env.reset()
     done, t0 = False, time.perf_counter()
+    masked_ppo = env.mechanism == "mask" and type(model).__name__ == "MaskablePPO"
     while not done:
-        a, _ = model.predict(obs, deterministic=True, action_masks=env.action_masks())
+        if masked_ppo:
+            a, _ = model.predict(obs, deterministic=True, action_masks=env.action_masks())
+        else:
+            a, _ = model.predict(obs, deterministic=True)
         obs, _, done, _, info = env.step(int(a))
     ms = (time.perf_counter() - t0) * 1e3
     alloc = [-1] * env.M
@@ -99,7 +117,7 @@ def exact_rows(scen: str, n: int, which: str = "test") -> dict:
     return out
 
 
-def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test") -> None:
+def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test", algo: str = "mask_ppo") -> None:
     scales = json.loads(LAT.SCALES_FILE.read_text())
     rows, summ = [], []
     for scen, models in runs.items():
@@ -107,18 +125,19 @@ def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test") ->
         ex = exact_rows(scen, n, which)
         sc = scales[scen]
         for obj, path in models.items():
-            model = load_model(path, device)
-            env = PlacementEnv(test, "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                               objective=obj, lat_scen=scen, lat_set=SETS[which][1], lat_scale=sc)
+            model = load_model(path, device, algo)
+            env = policy_env(test, algo, path, objective=obj, lat_scen=scen, lat_set=SETS[which][1], lat_scale=sc)
             rollout(model, env, 0)                                     # warm-up (lazy init, CUDA graphs)
             for i in range(len(test)):
                 info, alloc, ms = rollout(model, env, i)
                 e = ex[(i, LAT.SCHEME[obj])]
                 done = info["valid_placed"] == env.M and not info["exited"]
-                viol = info["capacity_violations"] + info["conflict_violations"] > 0
+                cap_v, priv_v = info["capacity_violations"] > 0, info["conflict_violations"] > 0
+                viol = cap_v or priv_v
                 ar, d = info["ar"], info["d_km"]
-                rows.append({"scenario": scen.upper(), "objective": obj, "scheme": LAT.SCHEME[obj], "instance": i,
+                rows.append({"algo": algo, "scenario": scen.upper(), "objective": obj, "scheme": LAT.SCHEME[obj], "instance": i,
                              "completed": done, "exited": info["exited"], "violated": viol,
+                             "capacity_violated": cap_v, "privacy_violated": priv_v,
                              "AR": round(ar, 8) if done else "", "D_km": round(d, 8) if done else "",
                              "L_prop_us": round(d / V * 1e6, 6) if done else "",
                              "J": round(LAT.score(ar, d, sc), 8) if done else "",
@@ -131,9 +150,11 @@ def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test") ->
             ok = [r for r in rs if r["completed"]]
             f = lambda k: np.array([float(r[k]) for r in ok])
             g = ci(f("gap")) if ok else (float("nan"),) * 3
-            summ.append({"scenario": scen.upper(), "objective": obj, "scheme": LAT.SCHEME[obj], "model": path, "n": len(rs),
+            summ.append({"algo": algo, "scenario": scen.upper(), "objective": obj, "scheme": LAT.SCHEME[obj], "model": path, "n": len(rs),
                          "completion_pct": 100 * len(ok) / len(rs),
                          "violation_pct": 100 * np.mean([r["violated"] for r in rs]),
+                         "capacity_violation_pct": 100 * np.mean([r["capacity_violated"] for r in rs]),
+                         "privacy_violation_pct": 100 * np.mean([r["privacy_violated"] for r in rs]),
                          "exit_pct": 100 * np.mean([r["exited"] for r in rs]),
                          "n_completed": len(ok),
                          "AR_pct": 100 * f("AR").mean(), "exact_AR_pct": 100 * f("exact_AR").mean(),
@@ -169,7 +190,7 @@ def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test") ->
 
 
 # ── request-shift diagnostic ─────────────────────────────────────────────────────────────────────────────────────
-def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 0) -> None:
+def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 0, algo: str = "mask_ppo") -> None:
     """Instance idx of the test set: capacities, conflicts and all coordinates fixed; two request distributions with the
     same total and the same per-service totals, (A) every request from the region nearest ECU a, (B) from the region
     nearest ECU b, a and b the two ECUs farthest apart. The exact solution of every scheme and every policy is
@@ -200,9 +221,8 @@ def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 
             var["exact"][obj] = {"alloc": r["alloc"], "AR": r["AR"], "D_km": r["D_km"], "proven": r["proven"],
                                  "on_ecu_a": sum(n == a for n in r["alloc"]), "on_ecu_b": sum(n == b for n in r["alloc"])}
         for obj, path in runs.get(scen, {}).items():
-            env = PlacementEnv([x], "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                               objective=obj, lat_scen=scen, lat_set="test", lat_scale=sc)
-            info, alloc, _ = rollout(load_model(path, device), env, 0)
+            env = policy_env([x], algo, path, objective=obj, lat_scen=scen, lat_set="test", lat_scale=sc)
+            info, alloc, _ = rollout(load_model(path, device, algo), env, 0)
             var["policy"][obj] = {"alloc": alloc, "completed": info["valid_placed"] == env.M and not info["exited"],
                                   "AR": info["ar"], "D_km": info["d_km"],
                                   "on_ecu_a": sum(n == a for n in alloc), "on_ecu_b": sum(n == b for n in alloc)}
@@ -224,6 +244,7 @@ def main() -> None:
     ap.add_argument("--set", default="test", choices=list(SETS), help="test (final) or val (validation, for step selection)")
     ap.add_argument("--out", default=str(ROOT / "results" / "latency_rl" / "eval"))
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--algo", default="mask_ppo", help="train.py algorithm the --runs models were trained with")
     ap.add_argument("--diagnostic", action="store_true")
     ap.add_argument("--diag-scen", default="eq")
     ap.add_argument("--diag-instance", type=int, default=0)
@@ -232,9 +253,9 @@ def main() -> None:
     torch.set_num_threads(1)
     runs = json.loads(Path(a.runs).read_text())
     if a.diagnostic:
-        diagnostic(runs, a.device, Path(a.out), a.diag_scen, a.diag_instance)
+        diagnostic(runs, a.device, Path(a.out), a.diag_scen, a.diag_instance, a.algo)
     else:
-        evaluate(runs, a.n_test, a.device, Path(a.out), a.set)
+        evaluate(runs, a.n_test, a.device, Path(a.out), a.set, a.algo)
 
 
 if __name__ == "__main__":

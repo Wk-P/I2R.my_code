@@ -29,8 +29,9 @@ Mechanisms:
             dual variable updated by the trainer, fixed within an episode (set_lambda
             takes effect at the next reset, v5.0.3) and visible in the observation as
             lambda / lam_max.
-  repair    an infeasible action is replaced by the capacity-based best-fit feasible ECU
-            (argmax demand / capacity); if none exists the episode ends
+  repair    an infeasible action is replaced by the feasible ECU of best marginal objective
+            (original problem / objective ar: capacity best-fit, argmax demand / capacity;
+            lat: least weighted distance; joint: largest partial J); if none exists the episode ends
             (dead end). Executed placements are therefore always feasible.
   (mask)    since v4.3.1.4 a dead end ends the episode before the next
             placement, so a masked agent never executes an infeasible one.
@@ -277,6 +278,20 @@ class PlacementEnv(gym.Env):
     def _conflict(self, n: int, m: int) -> bool:
         return bool(self.partners[m] & self.hosted[n])
 
+    def _repair_target(self, m: int, cand: np.ndarray) -> int:
+        """Repair: the feasible ECU with the best marginal value of the objective being optimised.
+        Original AR problem and objective "ar": capacity best-fit, argmax e_m / c_n (unchanged).
+        "lat": the smallest request-weighted distance W[m, n].
+        "joint": the largest J of the legal partial placement after placing m on n."""
+        if self.objective is None or self.objective == "ar":
+            return int(cand[np.argmax(self.e[m] / self.c[cand])])
+        if self.objective == "lat":
+            return int(cand[np.argmin(self.W[m, cand])])
+        k = len(self.legal_ecus)
+        ar = [(self.legal_ru + self.e[m] / self.c[n]) / (k + (n not in self.legal_ecus)) for n in cand]
+        j = [LAT.score(x, self.d_legal + self.W[m, n], self.lat_scale) for x, n in zip(ar, cand)]
+        return int(cand[int(np.argmax(j))])
+
     def _feasible(self, m: int) -> np.ndarray:
         return np.array([self.remaining[n] >= self.e[m] and not self._conflict(n, m)
                          for n in range(self.N)], dtype=bool)
@@ -478,8 +493,7 @@ class PlacementEnv(gym.Env):
                     r = -C.DIR_C * self.M if directional else self._tel(self._fail_reward(), True, ar0)
                     return self._obs(), r, True, False, self._info()
                 if feas.any():
-                    cand = np.flatnonzero(feas)
-                    a = int(cand[np.argmax(self.e[m] / self.c[cand])])
+                    a = self._repair_target(m, np.flatnonzero(feas))
                     self.repairs += 1
 
         cap_v = bool(self.remaining[a] < self.e[m])
