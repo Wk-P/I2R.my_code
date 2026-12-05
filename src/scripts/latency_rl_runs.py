@@ -150,14 +150,19 @@ class Manifest:
                   "groups": {f"{x}_{o}": {"algo": x, "objective": o} for x in algos for o in objs}, "params": params,
                   "references": old.get("references", []), "runs": old.get("runs", [])}
 
-    def set_run(self, algo: str, seed: int, scen: str, obj: str, exp_id: str, status: str, log: Path) -> None:
+    def set_run(self, algo: str, seed: int, scen: str, obj: str, exp_id: str, status: str, log: Path,
+                variant: str | None = None, train_args: list[str] | None = None) -> None:
         mech, learner = split(algo)
         runs = [r for r in self.m["runs"] if not (r.get("seed") == seed and r.get("scenario") == scen
                                                     and r.get("dir", "mask_ppo") == algo
-                                                    and (r.get("params") or {}).get("objective") == obj)]
-        runs.append({"key": f"{learner}_{NAME[mech]}_{obj}", "role": "main", "group": f"{algo}_{obj}", "depends_on": [],
+                                                    and (r.get("params") or {}).get("objective") == obj
+                                                    and r.get("variant") == variant)]
+        vs = f"_{variant}" if variant else ""
+        params = {"objective": obj, **({"variant": variant, "train_args": train_args} if variant else {})}
+        runs.append({"key": f"{learner}_{NAME[mech]}_{obj}{vs}", "role": "main", "group": f"{algo}_{obj}{vs}", "depends_on": [],
                      "RL_algorithm": learner.upper(), "strategy": NAME[mech], "seed": seed, "scenario": scen,
-                     "params": {"objective": obj}, "dir": algo, "exp_id": exp_id, "status": status})
+                     "params": params, "dir": algo, "exp_id": exp_id, "status": status,
+                     **({"variant": variant} if variant else {})})
         self.m["runs"] = runs
         self.m["updated_at"] = now()
         link = self.dir / f"{scen}_{algo}_{obj}_{exp_id}.log"       # the panel looks for logs/<batch>/*<exp_id>*.log
@@ -195,6 +200,9 @@ def main() -> None:
     ap.add_argument("--checkpoints", default=None)
     ap.add_argument("--resume-from", default=None, metavar="SPACE",
                     help="continue the final models listed in results/SPACE/runs_seed<s>.json; --steps = steps to add")
+    ap.add_argument("--variants", default=None, metavar="JSON",
+                    help='hyperparameter variants, e.g. {"base": [], "lr_half": ["--lr", "1.5e-4"]}: every job runs once '
+                         'per variant with these train.py arguments appended (they override algo_args); not with --resume-from')
     ap.add_argument("--no-mps", action="store_true", help="do not use CUDA MPS")
     ap.add_argument("--batch", default=None, help="panel batch name (logs/<batch>/manifest.json); default the space")
     ap.add_argument("--label", default=None, help="short panel label; kept from the manifest when omitted")
@@ -212,16 +220,19 @@ def main() -> None:
     else:
         for k in mps_env():
             env.pop(k, None)
-    jobs = [(al, int(s), sc, o) for al in a.algos.split(",") for s in a.seeds.split(",") for sc in a.scen.split(",")
-            for o in a.objectives.split(",")]
+    variants = json.loads(a.variants) if a.variants else {None: []}
+    if a.variants and a.resume_from:
+        sys.exit("--variants cannot be combined with --resume-from")
+    jobs = [(al, int(s), sc, o, v) for al in a.algos.split(",") for s in a.seeds.split(",") for sc in a.scen.split(",")
+            for o in a.objectives.split(",") for v in variants]
     resume = {}
     if a.resume_from:
         missing = []
-        for algo, seed, scen, obj in jobs:
+        for algo, seed, scen, obj, _ in jobs:
             path = runs_file(ROOT / "results" / a.resume_from, algo, seed)
             model = (json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}).get(scen, {}).get(obj)
             if model and any((ROOT / f"{model}{ext}").exists() for ext in ("", ".zip")):
-                resume[(algo, seed, scen, obj)] = model
+                resume[(algo, seed, scen, obj, None)] = model
             else:
                 missing.append(f"{algo} seed {seed} {scen} {obj}")
         if missing:
@@ -234,45 +245,45 @@ def main() -> None:
                                resumed_models={f"{k[0]}_s{k[1]}_{k[2]}_{k[3]}": v for k, v in resume.items()})
 
     plan = {j: new_exp_id() for j in jobs}
-    logname = lambda algo, seed, scen, obj: space / "logs" / f"{scen}_{algo}_{obj}_s{seed}.log"
-    for (algo, seed, scen, obj), exp_id in plan.items():
-        man.set_run(algo, seed, scen, obj, exp_id, "queued", logname(algo, seed, scen, obj))
+    logname = lambda algo, seed, scen, obj, v: space / "logs" / f"{scen}_{algo}_{obj}{f'_{v}' if v else ''}_s{seed}.log"
+    for (algo, seed, scen, obj, v), exp_id in plan.items():
+        man.set_run(algo, seed, scen, obj, exp_id, "queued", logname(algo, seed, scen, obj, v), v, variants[v] if v else None)
     running, failed = [], []
     t0 = time.time()
     while jobs or running:
         while jobs and len(running) < a.parallel:
-            algo, seed, scen, obj = job = jobs.pop(0)
+            algo, seed, scen, obj, v = job = jobs.pop(0)
             exp_id = plan[job]
-            log = logname(algo, seed, scen, obj)
+            log = logname(algo, seed, scen, obj, v)
             mech, learner = split(algo)
             cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo), *[x.format(scen=scen) for x in BASE],
                    "--objective", obj,
-                   "--steps", str(a.steps), "--seed", str(seed), "--device", a.device]
+                   "--steps", str(a.steps), "--seed", str(seed), "--device", a.device, *variants[v]]
             if a.checkpoints:
                 cmd += ["--checkpoints", a.checkpoints]
             if job in resume:
                 cmd += ["--resume", resume[job]]
-            run_env = dict(env, EXP_ID=exp_id, TRAIN_SEED=str(seed), RUN_KEY=f"{learner}_{NAME[mech]}_{obj}", RUN_GROUP=f"{algo}_{obj}",
-                           RUN_PARAMS=json.dumps({"objective": obj}))
+            run_env = dict(env, EXP_ID=exp_id, TRAIN_SEED=str(seed), RUN_KEY=f"{learner}_{NAME[mech]}_{obj}", RUN_GROUP=f"{algo}_{obj}{f'_{v}' if v else ''}",
+                           RUN_PARAMS=json.dumps({"objective": obj, **({"variant": v} if v else {})}))
             fh = open(log, "w", encoding="utf-8")
             running.append((subprocess.Popen(cmd, cwd=ROOT, env=run_env, stdout=fh, stderr=subprocess.STDOUT), fh,
-                            algo, seed, scen, obj, log, exp_id))
-            man.set_run(algo, seed, scen, obj, exp_id, "running", log)
-            print(f"[{time.time() - t0:7.0f} s] start {algo} {scen} {obj} seed {seed} exp_id {exp_id}", flush=True)
+                            algo, seed, scen, obj, v, log, exp_id))
+            man.set_run(algo, seed, scen, obj, exp_id, "running", log, v, variants[v] if v else None)
+            print(f"[{time.time() - t0:7.0f} s] start {algo} {scen} {obj} {v or ''} seed {seed} exp_id {exp_id}", flush=True)
         time.sleep(5)
         for r in list(running):
-            p, fh, algo, seed, scen, obj, log, exp_id = r
+            p, fh, algo, seed, scen, obj, v, log, exp_id = r
             if p.poll() is None:
                 continue
             fh.close()
             running.remove(r)
             model = final_model(log) if p.returncode == 0 else None
             if model:
-                record_model(space, algo, seed, scen, obj, model)
+                record_model(space, algo if not v else f"{algo}_{v}", seed, scen, obj, model)
             else:
                 failed.append(r)
-            man.set_run(algo, seed, scen, obj, exp_id, "done" if model else "failed", log)
-            print(f"[{time.time() - t0:7.0f} s] end   {algo} {scen} {obj} seed {seed}: exit {p.returncode}"
+            man.set_run(algo, seed, scen, obj, exp_id, "done" if model else "failed", log, v, variants[v] if v else None)
+            print(f"[{time.time() - t0:7.0f} s] end   {algo} {scen} {obj} {v or ''} seed {seed}: exit {p.returncode}"
                   f"{'' if model else ' (no model)'}", flush=True)
     for path in sorted({runs_file(space, al, int(s)) for al in a.algos.split(",") for s in a.seeds.split(",")}):
         if path.exists():
