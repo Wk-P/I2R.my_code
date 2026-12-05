@@ -488,6 +488,7 @@ def main():
     ap.add_argument("--gae-lambda", type=float, default=None,   # v4.4.4; default: PPO_GAE_LAMBDA in config
                     help="GAE lambda for PPO (1 = Monte-Carlo return minus V(s))")
     ap.add_argument("--lr", type=float, default=None, help="v4.4.5: PPO learning rate (default PPO_LR in config)")
+    ap.add_argument("--anneal", default="", help="v7.1.0: PPO, comma list of lr / ent: anneal the learning rate / entropy coefficient linearly to 0 over --steps")
     ap.add_argument("--fast", default=os.environ.get("FAST_PPO", "noval,gpubuf"), help="v6.2.0: comma list of speedups that keep the learning process bit for bit (A/B 2026-12-06: -8%% wall alone, -4%% with 4 runs under MPS): noval (no distribution argument checks), gpubuf (rollout uploaded once per update; graph Mask PPO only). Default both; 'none' = off")
     ap.add_argument("--ent-coef", type=float, default=None, help="v4.4.5: PPO entropy coefficient (default PPO_ENT_COEF)")
     ap.add_argument("--n-epochs", type=int, default=None, help="v6.0.0.2: PPO epochs per update (default PPO_N_EPOCHS)")
@@ -650,6 +651,26 @@ def main():
         extra.append(val_callback(a.val_every, run_dir / "val_curve.jsonl", lambda mdl: evaluate(
             mdl, test, mech, a.reward, main_cb.lam if mech == "lagrange" else 0.0, learner, a.obs, a.full_episode,
             a.exit_action, a.action, a.order, a.order_seed, a.lambda_max, lat_kw("test"))))
+    if a.anneal:                                        # v7.1.0: linear to 0 over the run (progress_remaining 1 -> 0)
+        assert learner == "ppo", "--anneal: PPO only"
+        ann = set(a.anneal.split(","))
+        assert ann <= {"lr", "ent"}, a.anneal
+        if "lr" in ann:
+            lr0 = float(model.lr_schedule(1.0))
+            model.lr_schedule = lambda p, lr0=lr0: lr0 * max(p, 0.0)   # the last rollout may overshoot --steps
+        if "ent" in ann:
+            from stable_baselines3.common.callbacks import BaseCallback
+
+            class EntAnneal(BaseCallback):
+                def _on_training_start(self):
+                    self.ent0 = float(self.model.ent_coef)
+
+                def _on_rollout_start(self):
+                    self.model.ent_coef = self.ent0 * max(self.model._current_progress_remaining, 0.0)
+
+                def _on_step(self):
+                    return True
+            extra.append(EntAnneal())
     if extra:
         from stable_baselines3.common.callbacks import CallbackList
         cb = CallbackList([main_cb, *extra])
@@ -688,6 +709,7 @@ def main():
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,
             "lr": C.PPO_LR if a.lr is None else a.lr,
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,
+            "anneal": a.anneal or None,
             "n_epochs": C.PPO_N_EPOCHS if a.n_epochs is None else a.n_epochs, "target_kl": a.target_kl} if learner == "ppo" else {}),
         "hp": json.loads(a.hp) if a.hp else None, "val": val_summary(ev),
         "objective": a.objective, "lat_scales": (a.lat_scales or "results/latency_ar_study/scales.json") if a.objective else None,
