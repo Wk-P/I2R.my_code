@@ -51,7 +51,8 @@ import optuna
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src" / "scripts"))
-from latency_rl_runs import BASE, NAME, PY, VERSION, algo_args, git_branch, git_commit, mps_start, now, split, write_json   # noqa: E402
+from latency_rl_runs import BASE, NAME, PY, VERSION, algo_args, mps_start, split   # noqa: E402
+from shared.batch_manifest import TrainingBatch                              # noqa: E402
 from shared.paths import new_exp_id                                         # noqa: E402
 
 GAP = {"ar": "ar_gap", "lat": "lat_gap", "joint": "j_gap"}
@@ -90,44 +91,37 @@ def _eval(job: dict) -> dict:
 
 
 class Manifest:
-    """logs/<batch>/manifest.json for the panel: one run per trial, updated from the trial threads."""
+    """logs/<batch>/manifest.json for the panel (docs/data_spec.md §2, purpose tune): one run per trial, updated from the
+    trial threads; written and checked by shared.batch_manifest.TrainingBatch."""
 
     def __init__(self, a, name: str, log_dir: Path):
-        self.path, self.lock = log_dir / "manifest.json", threading.Lock()
         mech, learner = split(a.algo)
-        old = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        self.tb = TrainingBatch(name)
+        old = self.tb.old
         title = {"zh": f"Optuna 调参 · {a.scen.upper()} {a.algo} {a.objective}（每次试验 {a.steps / 1e6:g}M 步）",
                  "en": f"Optuna tuning · {a.scen.upper()} {a.algo} {a.objective} ({a.steps / 1e6:g}M steps per trial)"}
-        self.m = {**old, "schema": 3, "batch": name, "version": old.get("version") or f"{VERSION}-{name}", "purpose": "tune",
-                  "commit": git_commit(), "branch": git_branch(), "results_space": a.space, "driver_pid": os.getpid(),
-                  "driver_script": "src/scripts/tune_latency.py", "created_at": old.get("created_at") or now(),
-                  "updated_at": now(), "title": old.get("title") or title,
-                  "label": old.get("label") or f"Optuna · {a.scen.upper()} {a.algo} {a.objective}",
-                  "RL_algorithm": [learner.upper()], "strategies": [NAME[mech]], "seeds": [a.seed], "scenarios": [a.scen],
-                  "params": {"steps": a.steps, "eval_every": a.eval_every, "objectives": [a.objective], "algos": [a.algo],
-                             "trials": a.trials, "n_val": a.n, "target": {"completion": a.t_compl, "gap": a.t_gap},
-                             "value": f"{FAIL_WEIGHT:g} * (1 - completion) + {GAP[a.objective]}", "net": "graph",
-                             "reward": "ar_pen", "gamma": 1.0, "full_episode": True, "parallel": a.parallel, "device": "cuda"},
-                  "groups": old.get("groups", {}), "references": old.get("references", []), "runs": old.get("runs", [])}
+        self.tb.start("tune", __file__, version=old.get("version") or f"{VERSION}-{name}", results_space=a.space,
+                      title=old.get("title") or title,
+                      label=old.get("label") or f"Optuna · {a.scen.upper()} {a.algo} {a.objective}",
+                      RL_algorithm=[learner.upper()], strategies=[NAME[mech]], seeds=[a.seed], scenarios=[a.scen],
+                      params={"steps": a.steps, "eval_every": a.eval_every, "objectives": [a.objective], "algos": [a.algo],
+                              "trials": a.trials, "n_val": a.n, "target": {"completion": a.t_compl, "gap": a.t_gap},
+                              "value": f"{FAIL_WEIGHT:g} * (1 - completion) + {GAP[a.objective]}", "net": "graph",
+                              "reward": "ar_pen", "gamma": 1.0, "full_episode": True, "parallel": a.parallel, "device": "cuda"})
         self.base = {"role": "main", "depends_on": [], "RL_algorithm": learner.upper(), "strategy": NAME[mech],
                      "seed": a.seed, "scenario": a.scen, "dir": a.algo}
-        self.objective, self.dir = a.objective, log_dir
-        with self.lock:
-            write_json(self.path, self.m)
+        self.objective = a.objective
 
     def set(self, number: int, exp_id: str, status: str, log: Path | None = None, **params) -> None:
-        with self.lock:
-            runs = self.m["runs"]
-            r = next((x for x in runs if x.get("exp_id") == exp_id), None)
-            if r is None:
-                r = {"key": f"trial{number:03d}", "group": f"trial{number:03d}", **self.base,
-                     "params": {"objective": self.objective, "trial": number}, "exp_id": exp_id}
-                runs.append(r)
-                self.m["groups"][r["group"]] = {"algo": self.base["dir"], "objective": self.objective}
-            r["status"] = status
-            r["params"].update(params)
-            self.m["updated_at"] = now()
-            write_json(self.path, self.m)
+        with self.tb.lock:
+            known = any(x.get("exp_id") == exp_id for x in self.tb.m["runs"])
+        if known:
+            self.tb.update_run(exp_id, status, log, **params)
+            return
+        group = f"trial{number:03d}"
+        self.tb.m["groups"][group] = {"algo": self.base["dir"], "objective": self.objective}
+        self.tb.put_run({"key": group, "group": group, **self.base, "exp_id": exp_id, "status": status,
+                         "params": {"objective": self.objective, "trial": number, **params}}, log=log)
 
 
 def make_objective(a, env_base: dict, pool: ProcessPoolExecutor, log_dir: Path, man: Manifest):

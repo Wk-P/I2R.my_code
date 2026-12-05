@@ -26,6 +26,14 @@
 
 驱动脚本**开跑前**写出完整计划，启动一个 run 时只填入它的 `exp_id`。
 
+**写入方式（v7.0.0 起）**：训练批次一律通过 `src/shared/batch_manifest.py` 的 `TrainingBatch` 写（`start` 写批次字段，`put_run` 增加或替换 run，`update_run` 改状态与 run 的 `params`）。每次写入都会先用 `validate` 检查本规范，违反时抛出 `ValueError`，不写文件，这样问题在冒烟运行时就会暴露，而不是等到看板上才发现。现在 `latency_rl_runs.py` 和 `tune_latency.py` 都用它写入。新的驱动脚本不要自己拼 manifest。
+
+驱动跑完冒烟运行后，在看板仓库检查看板的显示与文件是否一致，有 ERROR 就不算能用：
+
+```bash
+cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名>    # 或 --running / --all
+```
+
 ```json
 {
   "schema": 3,
@@ -76,12 +84,14 @@
 
 规则：
 
-1. 计划总数 = `len(runs)`。
+1. 计划总数 = `len(runs)`；tune 批次的 run 逐个出现，计划总数取 `params.trials`（看板取两者中较大的）。
 2. run 的 `params` 中值为 `null` 表示尚未确定（例如等待同批次扫描的 `lambda_max`），确定后驱动回填。
 3. `depends_on` 列出要等待的组名；组内 run 全部结束之前，依赖它的 run 显示为「等待」。
 4. `driver_pid`：驱动还活着、run 尚未全部完成时，批次显示为「运行中」。
-5. smoke 批次：`purpose: "smoke"`，批次名以 `_smoke` 结尾；数据写 `results/smoke/`，报告写 `logs/<批次名>/report/`。
-6. 报告目录（正式批次 `paper_contents/v<版本>/`）除 `report.md` / `report.en.md` 外，还有给看板画图的 `report_data.json`（学习曲线、计时）和 `lam_sweep_<算法>.json`（λ_max 扫描）。
+5. `purpose` 取值：`main` 正式 / `smoke` 冒烟 / `sweep` 扫描 / `tune` 调参（Optuna 等），以及 §6 的不训练批次 `eval` / `diag` / `data`。**`tune` 批次有 run，算训练批次**（看板按 run 和驱动判断状态）；驱动结束后即视为「已完成」，被剪枝的 trial 不算中断。tune 批次的 `params` 还需要：`trials`（计划 trial 数）、`eval_every`、`target`（`{"completion", "gap"}`）、`value`（目标函数的写法）。
+6. 驱动用 `driver_script`（相对仓库根的路径）配合 `driver_pid`，看板凭这两项判断驱动是否还在运行；只写 `driver_pid` 是错误。
+7. smoke 批次：`purpose: "smoke"`，批次名以 `_smoke` 结尾；数据写 `results/smoke/`，报告写 `logs/<批次名>/report/`。
+8. 报告目录（正式批次 `paper_contents/v<版本>/`）除 `report.md` / `report.en.md` 外，还有给看板画图的 `report_data.json`（学习曲线、计时）和 `lam_sweep_<算法>.json`（λ_max 扫描）。
 
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
 
@@ -107,6 +117,29 @@
 ```
 
 `batch` / `key` / `role` / `group` / `params` 由驱动通过环境变量 `RUN_BATCH`、`RUN_KEY`、`RUN_ROLE`、`RUN_GROUP`、`RUN_PARAMS` 传入。训练结束后的指标仍写在 `results.json`。
+
+### 3.1 run 的状态（manifest 里的 `status`）
+
+| status | 含义 | 看板的判断依据 |
+|---|---|---|
+| `queued` | 已计划，未启动 | 结果目录不存在 |
+| `running` | 训练中 | 训练进程还在，或驱动还活着且 run 的日志最近有更新 |
+| `done` | 训练完成 | 结果目录里有 `results.json` |
+| `failed` | 进程异常退出 / 没有最终模型 | 看板显示为「已中断」 |
+| `stopped` | 被停止。若 `params.pruned_at` = 步数，表示被调参剪枝（显示「已剪枝 @步数」） | 结果目录存在但没有 `results.json` |
+
+看板以结果目录和进程为准，manifest 里的 `status` 是驱动写下的记录，两者应当一致。
+
+### 3.2 中间结果（每个 run 的结果目录 `results/<results_space>/<scenario>/<dir>/<exp_id>/`）
+
+| 文件 | 谁写 | 内容 |
+|---|---|---|
+| `run.json` | train.py，开始时 | §3 |
+| `ckpt_<步数>_<exp_id>.zip` | train.py，到达 `--checkpoints` / `--eval-every` 时 | 中间模型 |
+| `ckpt_eval.json` | `latency_ckpt_eval.py` 的 `store()`（tune_latency.py 每到一个评估点调用；`latency_ckpt_eval.py --batch` 事后补评估） | `{"schema": 1, "set": "val", "objective", "algo", "scenario", "steps": [{"step", "completion", "ar_gap", "lat_gap", "j_gap", "score", "wall_s", ...}]}`，按步数排序，最终模型也记为一步 |
+| `results.json` | train.py，结束时 | 最终指标；有它才算 `done` |
+
+看板对**任何状态**的 run 都读 `ckpt_eval.json` 的最后一步（运行中、被剪枝、中断的 run 也显示「@步数」的中间评估）。tune 的 trial 另外把 `score`、`score_step`、`completion`、`hit_step`、`hit_s`、`pruned_at`、`train_s` 和超参写进 manifest 里该 run 的 `params`。
 
 ## 4. 看板
 
@@ -135,7 +168,7 @@
 | 字段 | 含义 |
 |---|---|
 | `schema` | 3 |
-| `purpose` | `eval`（评估已有模型）/ `diag`（诊断）/ `data`（生成数据） |
+| `purpose` | `eval`（评估已有模型）/ `diag`（诊断）/ `data`（生成数据）。`tune` 只有在没有 run 时才属于这一类，有 run 时按 §2 处理 |
 | `script` | 脚本路径，例如 `src/scripts/eval_ckpt_v6.py`；看板用它和 `driver_pid` 判断是否仍在运行 |
 | `depends_on` | 输入批次名列表（看板上链接过去），例如 `["v6.0.0", "v6.0.1"]` |
 | `inputs` / `outputs` | 非批次的输入 / 产出文件（可用 `{scen}` 占位） |

@@ -43,6 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+from shared.batch_manifest import TrainingBatch  # noqa: E402
 from shared.paths import new_exp_id  # noqa: E402
 
 PY = sys.executable
@@ -119,13 +120,11 @@ def write_json(path: Path, obj) -> None:
 
 
 class Manifest:
-    """logs/<batch>/manifest.json, in the schema the panel reads (as written by run_campaign.py)."""
+    """logs/<batch>/manifest.json (docs/data_spec.md §2), written and checked by shared.batch_manifest.TrainingBatch."""
 
     def __init__(self, a, mps: bool):
-        self.dir = ROOT / "logs" / a.batch
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.path = self.dir / "manifest.json"
-        old = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        self.tb = TrainingBatch(a.batch)
+        old = self.tb.old
         seeds = sorted({*old.get("seeds", []), *(int(s) for s in a.seeds.split(","))})
         scens = list(dict.fromkeys([*old.get("scenarios", []), *a.scen.split(",")]))
         objs = list(dict.fromkeys([*(old.get("params") or {}).get("objectives", []), *a.objectives.split(",")]))
@@ -140,35 +139,24 @@ class Manifest:
         title = old.get("title") or {"zh": a.space, "en": a.space}
         if a.title:
             title = {"zh": a.title, "en": a.title_en or a.title}
-        self.m = {**old, "schema": 3, "batch": a.batch, "version": old.get("version") or f"{VERSION}-{a.space}",
-                  "purpose": old.get("purpose", "main"), "commit": git_commit(), "branch": git_branch(), "results_space": a.space,
-                  "driver_pid": os.getpid(), "driver_script": "src/scripts/latency_rl_runs.py",
-                  "created_at": old.get("created_at") or now(), "updated_at": now(), "title": title,
-                  "label": a.label or old.get("label") or a.space, "RL_algorithm": list(dict.fromkeys(split(x)[1].upper() for x in algos)),
-                  "strategies": list(dict.fromkeys(NAME[split(x)[0]] for x in algos)),
-                  "seeds": seeds, "scenarios": scens,
-                  "groups": {f"{x}_{o}": {"algo": x, "objective": o} for x in algos for o in objs}, "params": params,
-                  "references": old.get("references", []), "runs": old.get("runs", [])}
+        self.tb.start(old.get("purpose", "main"), __file__, version=old.get("version") or f"{VERSION}-{a.space}",
+                      results_space=a.space, title=title, label=a.label or old.get("label") or a.space,
+                      RL_algorithm=list(dict.fromkeys(split(x)[1].upper() for x in algos)),
+                      strategies=list(dict.fromkeys(NAME[split(x)[0]] for x in algos)), seeds=seeds, scenarios=scens,
+                      groups={f"{x}_{o}": {"algo": x, "objective": o} for x in algos for o in objs}, params=params)
+        self.m = self.tb.m
 
     def set_run(self, algo: str, seed: int, scen: str, obj: str, exp_id: str, status: str, log: Path,
                 variant: str | None = None, train_args: list[str] | None = None) -> None:
         mech, learner = split(algo)
-        runs = [r for r in self.m["runs"] if not (r.get("seed") == seed and r.get("scenario") == scen
-                                                    and r.get("dir", "mask_ppo") == algo
-                                                    and (r.get("params") or {}).get("objective") == obj
-                                                    and r.get("variant") == variant)]
         vs = f"_{variant}" if variant else ""
         params = {"objective": obj, **({"variant": variant, "train_args": train_args} if variant else {})}
-        runs.append({"key": f"{learner}_{NAME[mech]}_{obj}{vs}", "role": "main", "group": f"{algo}_{obj}{vs}", "depends_on": [],
-                     "RL_algorithm": learner.upper(), "strategy": NAME[mech], "seed": seed, "scenario": scen,
-                     "params": params, "dir": algo, "exp_id": exp_id, "status": status,
-                     **({"variant": variant} if variant else {})})
-        self.m["runs"] = runs
-        self.m["updated_at"] = now()
-        link = self.dir / f"{scen}_{algo}_{obj}_{exp_id}.log"       # the panel looks for logs/<batch>/*<exp_id>*.log
-        if log.exists() and not link.is_symlink():     # a queued run has no log yet: link it once it starts
-            link.symlink_to(log.resolve())
-        write_json(self.path, self.m)
+        same = lambda r: (r.get("seed") == seed and r.get("scenario") == scen and r.get("dir", "mask_ppo") == algo
+                          and (r.get("params") or {}).get("objective") == obj and r.get("variant") == variant)
+        self.tb.put_run({"key": f"{learner}_{NAME[mech]}_{obj}{vs}", "role": "main", "group": f"{algo}_{obj}{vs}",
+                         "depends_on": [], "RL_algorithm": learner.upper(), "strategy": NAME[mech], "seed": seed,
+                         "scenario": scen, "params": params, "dir": algo, "exp_id": exp_id, "status": status,
+                         **({"variant": variant} if variant else {})}, same, log)   # log linked once it exists
 
 
 def final_model(log: Path) -> str | None:
