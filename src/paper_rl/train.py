@@ -651,26 +651,28 @@ def main():
         extra.append(val_callback(a.val_every, run_dir / "val_curve.jsonl", lambda mdl: evaluate(
             mdl, test, mech, a.reward, main_cb.lam if mech == "lagrange" else 0.0, learner, a.obs, a.full_episode,
             a.exit_action, a.action, a.order, a.order_seed, a.lambda_max, lat_kw("test"))))
-    if a.anneal:                                        # v7.1.0: linear to 0 over the run (progress_remaining 1 -> 0)
+    if a.anneal:                                        # v7.1.0: linear to 0 over THIS call's --steps (a resumed run too)
         assert learner == "ppo", "--anneal: PPO only"
         ann = set(a.anneal.split(","))
         assert ann <= {"lr", "ent"}, a.anneal
-        if "lr" in ann:
-            lr0 = float(model.lr_schedule(1.0))
-            model.lr_schedule = lambda p, lr0=lr0: lr0 * max(p, 0.0)   # the last rollout may overshoot --steps
-        if "ent" in ann:
-            from stable_baselines3.common.callbacks import BaseCallback
+        from stable_baselines3.common.callbacks import BaseCallback
 
-            class EntAnneal(BaseCallback):
-                def _on_training_start(self):
-                    self.ent0 = float(self.model.ent_coef)
+        class Anneal(BaseCallback):
+            f = 1.0                                     # 1 at the first update of this call -> 0 at --steps
 
-                def _on_rollout_start(self):
-                    self.model.ent_coef = self.ent0 * max(self.model._current_progress_remaining, 0.0)
+            def _on_training_start(self):
+                self.t0, self.lr0, self.ent0 = self.model.num_timesteps, float(self.model.lr_schedule(1.0)), float(self.model.ent_coef)
+                if "lr" in ann:
+                    self.model.lr_schedule = lambda _p: self.lr0 * Anneal.f
 
-                def _on_step(self):
-                    return True
-            extra.append(EntAnneal())
+            def _on_rollout_start(self):
+                Anneal.f = max(0.0, 1.0 - (self.model.num_timesteps - self.t0) / a.steps)   # last rollout may overshoot
+                if "ent" in ann:
+                    self.model.ent_coef = self.ent0 * Anneal.f
+
+            def _on_step(self):
+                return True
+        extra.append(Anneal())
     if extra:
         from stable_baselines3.common.callbacks import CallbackList
         cb = CallbackList([main_cb, *extra])
