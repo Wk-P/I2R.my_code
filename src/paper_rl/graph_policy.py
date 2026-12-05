@@ -13,6 +13,8 @@ With action_masks=None, MaskableActorCriticPolicy behaves as a plain categorical
 """
 from __future__ import annotations
 
+import numpy as np
+import torch as th
 from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
 
 from paper_rl.graph_net import GraphPolicyNet, decode_raw, raw_lambda, raw_latency, run_graphed
@@ -22,11 +24,12 @@ class GraphMaskablePolicy(MaskableActorCriticPolicy):
     def __init__(self, observation_space, action_space, lr_schedule, n_ecu: int = 0, n_svc: int = 0,
                  d: int = 128, heads: int = 4, layers: int = 3, glob_std: bool = False, separate: bool = False,
                  pair_head: bool = False, plan: bool = False, plan_decay: bool = False, glob3: bool = False,
-                 lam_in: bool = False, mask_logits: bool = True, feas_in: bool = True, lat_in: bool = False, **kwargs):
+                 lam_in: bool = False, mask_logits: bool = True, feas_in: bool = True, lat_in: bool = False, fast_dist: bool = False, **kwargs):
         self.n_ecu, self.n_svc = n_ecu, n_svc
         self.gkw = dict(d=d, heads=heads, layers=layers, glob_std=glob_std, pair_head=pair_head, plan=plan, plan_decay=plan_decay, glob3=glob3,
                         lam_in=lam_in, feas_in=feas_in, **({"lat_in": True} if lat_in else {}))
         self.separate, self.mask_logits = separate, mask_logits
+        self.fast_dist = fast_dist                      # v6.2.0: no torch argument checks; own cheap ones at rollout (fast_ppo)
         assert not kwargs.pop("use_sde", False), "state-dependent exploration is for continuous actions"   # plain PPO passes it (v4.5.4)
         super().__init__(observation_space, action_space, lr_schedule, **kwargs)
 
@@ -38,7 +41,7 @@ class GraphMaskablePolicy(MaskableActorCriticPolicy):
 
     def _get_constructor_parameters(self):
         data = super()._get_constructor_parameters()
-        data.update(n_ecu=self.n_ecu, n_svc=self.n_svc, separate=self.separate, mask_logits=self.mask_logits, **self.gkw)
+        data.update(n_ecu=self.n_ecu, n_svc=self.n_svc, separate=self.separate, mask_logits=self.mask_logits, fast_dist=self.fast_dist, **self.gkw)
         return data
 
     def _run(self, obs):
@@ -55,13 +58,23 @@ class GraphMaskablePolicy(MaskableActorCriticPolicy):
         return logits[:, :self.action_space.n], value.unsqueeze(-1)
 
     def _dist(self, logits, action_masks):
-        dist = self.action_dist.proba_distribution(action_logits=logits)
+        if self.fast_dist:
+            from paper_rl.fast_ppo import FastMaskableCategorical
+            self.action_dist.distribution = FastMaskableCategorical(logits=logits.view(-1, self.action_dist.action_dim))
+            dist = self.action_dist
+        else:
+            dist = self.action_dist.proba_distribution(action_logits=logits)
         if action_masks is not None:
             dist.apply_masking(action_masks)
         return dist
 
     def forward(self, obs, deterministic: bool = False, action_masks=None):
         logits, values = self._run(obs)
+        if self.fast_dist:                              # the checks validation would catch, once per rollout step
+            assert bool(th.isfinite(logits).all()), "non-finite policy logits"
+            if action_masks is not None:
+                m = action_masks if th.is_tensor(action_masks) else np.asarray(action_masks)
+                assert bool(m.reshape(len(logits), -1).any(-1).all()), "a state has no legal action"
         dist = self._dist(logits, action_masks)
         actions = dist.get_actions(deterministic=deterministic)
         return actions, values, dist.log_prob(actions)
