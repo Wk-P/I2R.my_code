@@ -78,7 +78,8 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
                 gae_lambda: float | None = None, lr: float | None = None, ent_coef: float | None = None,
                 glob_std: bool = False, separate: bool = False, pair_head: bool = False, group_k: int = 0,
                 plan: bool = False, plan_decay: bool = False, glob3: bool = False, eps_frac: float | None = None,
-                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None, lat_in: bool = False, fast: tuple = (), net_kw: dict | None = None):
+                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None, lat_in: bool = False, fast: tuple = (), net_kw: dict | None = None,
+                branch_k: int = 0, branch_impl: str = "gpu"):
     if learner == "ppo":
         kw = dict(policy="MlpPolicy", env=env, learning_rate=C.PPO_LR if lr is None else lr, n_steps=C.PPO_N_STEPS,
                   batch_size=C.PPO_BATCH_SIZE, n_epochs=C.PPO_N_EPOCHS if n_epochs is None else n_epochs, target_kl=target_kl, gamma=C.PPO_GAMMA if gamma is None else gamma,
@@ -92,16 +93,19 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
             kw.update(policy=GraphMaskablePolicy, policy_kwargs=dict(n_ecu=n, n_svc=m, glob_std=glob_std, separate=separate, pair_head=pair_head, plan=plan, plan_decay=plan_decay, glob3=glob3,
                                                                   lam_in=mech == "lagrange", mask_logits=mech == "mask",
                                                                   feas_in=True, lat_in=lat_in, fast_dist="noval" in fast, **(net_kw or {})))
-        if mech == "mask" and "gpubuf" in fast and not group_k and net == "graph":   # v6.2.0: rollout uploaded once per update
+        if mech == "mask" and "gpubuf" in fast and not group_k and not branch_k and net == "graph":   # v6.2.0: rollout uploaded once per update
             from paper_rl.fast_ppo import GpuMaskableRolloutBuffer
             kw.update(rollout_buffer_class=GpuMaskableRolloutBuffer)
+        if mech == "mask" and branch_k:                # same-state branching, leave-one-out advantage (branch_ppo.py)
+            from paper_rl.branch_ppo import BranchMaskablePPO
+            return BranchMaskablePPO(branch_k=branch_k, branch_seed=seed, branch_impl=branch_impl if device != "cpu" else "loop", **kw)
         if mech == "mask" and group_k:                 # v4.4.11: same-instance groups, instance-wise baseline
             from paper_rl.group_ppo import GroupMaskablePPO
             return GroupMaskablePPO(group_k=group_k, group_seed=seed, **kw)
         if mech == "mask":
             from sb3_contrib import MaskablePPO
             return MaskablePPO(**kw)
-        assert not group_k, "--group-k: Mask PPO only"
+        assert not group_k and not branch_k, "--group-k / --branch-k: Mask PPO only"
         from stable_baselines3 import PPO
         return PPO(**kw)
     from stable_baselines3 import DQN
@@ -530,6 +534,11 @@ def main():
                     help="v4.4.13: with --plan, weight the plan term by beta_t = (M - t) / M")
     ap.add_argument("--group-k", type=int, default=0,
                     help="v4.4.11: Mask PPO; K trajectories per training instance, advantage G_k - mean_k G (0 = off)")
+    ap.add_argument("--branch-k", type=int, default=0,
+                    help="Mask PPO; at every state of a sampled episode K-1 extra sampled actions are rolled out, advantage "
+                         "G_k - mean of the other K-1 returns from the same state (paper_rl/branch_ppo.py; 0 = off)")
+    ap.add_argument("--branch-impl", default="gpu", choices=("gpu", "loop"),
+                    help="--branch-k rollout: gpu = waves on paper_rl.torch_env (bit-identical env on GPU tensors), loop = per-env slots")
     ap.add_argument("--grad-diag", action="store_true",
                     help="v4.4.8: --net graph, shared encoder; log cos(grad L_pi, grad vf_coef*L_V) on the encoder per rollout")
     ap.add_argument("--bc", action="store_true",                # v4.4.2: ILP-demonstration warm start (Mask PPO only)
@@ -619,7 +628,9 @@ def main():
         model = build_model(learner, mech, venv, a.seed, n, gamma, a.exit_action, m, a.action, a.net, a.device, a.gae_lambda, a.lr, a.ent_coef, a.glob_std, a.separate_critic, a.pair_head, a.group_k, a.plan, a.plan_decay, a.glob3,
                             None if a.eps_steps is None else min(1.0, a.eps_steps / a.steps), a.n_epochs, a.target_kl,
                             json.loads(a.hp) if a.hp else None, lat_in=bool(a.objective), fast=tuple(a.fast.split(",")) if a.fast not in ("", "none") else (),
-                            net_kw={k: v for k, v in (("d", a.d), ("layers", a.layers), ("heads", a.heads)) if v is not None})
+                            net_kw={k: v for k, v in (("d", a.d), ("layers", a.layers), ("heads", a.heads)) if v is not None},
+                            branch_k=a.branch_k, branch_impl=a.branch_impl)
+        assert not a.branch_k or scale == 1.0, "--branch-k steps the unwrapped env: reward_norm none only"
     bc_info = None
     if a.bc:                                            # v4.4.2: behaviour cloning on ILP optima, then PPO
         assert learner == "ppo" and mech == "mask" and a.action == "ecu", "--bc: Mask PPO, ECU action only"
@@ -716,7 +727,7 @@ def main():
         "created_at": datetime.datetime.now().isoformat(), "exp_id": exp_id, "version": VERSION,
         "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "N": n, "M": m, "algo": a.algo,
         "mechanism": mech, "learner": learner, "reward_mode": a.reward, "reward_norm": a.reward_norm, "obs": a.obs, "gamma": gamma, "full_episode": a.full_episode, "exit_action": a.exit_action, "action_mode": a.action, "seed": a.seed,
-        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed,
+        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "branch_k": a.branch_k, "branch_impl": a.branch_impl if a.branch_k else None, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed,
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,
             "lr": C.PPO_LR if a.lr is None else a.lr,
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,

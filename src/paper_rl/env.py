@@ -214,6 +214,7 @@ class PlacementEnv(gym.Env):
         self.observation_space = gym.spaces.Box(-1.0, 1.0 if obs_mode != "raw" else 1e4,
                                                 (obs_dim(self.N, self.M, obs_mode, action_mode, objective) + self.raw_lam,), np.float32)
         self._pairs = np.triu_indices(self.M, k=1)       # (i, j), i < j, in placement order
+        self._static: dict = {}                          # instance index -> _build_static (instances never change)
 
     # ── setup ────────────────────────────────────────────────────────────────
     def set_lambda(self, lam: float) -> None:
@@ -226,6 +227,29 @@ class PlacementEnv(gym.Env):
     def use_instance(self, idx: int) -> None:
         self._fixed = idx
 
+    def _build_static(self, inst: dict, idx: int) -> tuple:
+        """Everything reset derives from the instance alone (read-only afterwards)."""
+        order = service_order(inst, self.order_mode, self.order_seed)
+        pos = {old: new for new, old in enumerate(order)}
+        c = np.array(inst["ECUs"], dtype=np.float32)
+        e = np.array([inst["SVCs"][m] for m in order], dtype=np.float32)
+        sets = [frozenset(pos[m] for m in s) for s in inst["conflict_sets"]]
+        partners = [set().union(*(s for s in sets if m in s)) - {m} if any(m in s for s in sets)
+                    else set() for m in range(self.M)]
+        adj = np.zeros((self.M, self.M), dtype=np.float32)
+        for m, ps in enumerate(partners):
+            adj[m, list(ps)] = 1.0
+        partner_idx = [np.array(sorted(ps), dtype=int) for ps in partners]
+        W = lat_obs = None
+        if self.objective is not None:
+            W0, share = _lat_inputs(inst, self.lat_scen, self.lat_set, idx)
+            W = W0[order]                                   # placement order; D = sum_k W[k, n(k)]
+            sh = share[order]
+            dbar = np.divide(W, sh[:, None], out=np.zeros_like(W), where=sh[:, None] > 0)
+            lat_obs = np.concatenate([(dbar / LAT.D_CAP_KM).ravel(), sh]).astype(np.float32)
+        return (float(inst.get("ar_star", 0.0)), order, c, e, sets, partners, float(c.max()), adj[self._pairs],
+                adj.ravel(), partner_idx, W, lat_obs)
+
     def _reset(self, seed=None, options=None):
         super().reset(seed=seed)
         if seed is not None:
@@ -234,31 +258,19 @@ class PlacementEnv(gym.Env):
         self._fixed = None
         inst = self.instances[idx]
         self.inst_idx = idx
-        self.ar_star = float(inst.get("ar_star", 0.0))
-        order = service_order(inst, self.order_mode, self.order_seed)
-        self.order = order                                  # placement position -> original service index
-        pos = {old: new for new, old in enumerate(order)}
-        self.c = np.array(inst["ECUs"], dtype=np.float32)
-        self.e = np.array([inst["SVCs"][m] for m in order], dtype=np.float32)
-        self.sets = [frozenset(pos[m] for m in s) for s in inst["conflict_sets"]]
-        self.partners = [set().union(*(s for s in self.sets if m in s)) - {m} if any(m in s for s in self.sets)
-                         else set() for m in range(self.M)]
-        self.max_cap = float(self.c.max())
-        adj = np.zeros((self.M, self.M), dtype=np.float32)
-        for m, ps in enumerate(self.partners):
-            adj[m, list(ps)] = 1.0
-        self.conflict_pairs = adj[self._pairs]           # raw conflict graph, upper triangle
-        self._adj_flat = adj.ravel()                     # v5.0.0: raw observation parts, built once per episode
+        st = self._static.get(idx)
+        if st is None:                                      # per-instance constants, built once per env (same values)
+            st = self._static[idx] = self._build_static(inst, idx)
+        (self.ar_star, self.order, self.c, self.e, self.sets, self.partners, self.max_cap, self.conflict_pairs,
+         self._adj_flat, self._partner_idx, W, lat_obs) = st
+        self.c, self.e = self.c.copy(), self.e.copy()
         self._assign = np.zeros(self.M, dtype=np.float32)   # ECU + 1 of every placed service, updated on placement
         self.remaining = self.c.copy()
         self.hosted = [set() for _ in range(self.N)]       # every executed placement
+        self._block = np.zeros((self.M, self.N), dtype=bool)   # [m, n]: a privacy partner of m is hosted on n
         self.d_legal = 0.0                                  # v7: request-weighted distance (km) of the legal placements
         if self.objective is not None:
-            W, share = _lat_inputs(inst, self.lat_scen, self.lat_set, idx)
-            self.W = W[order]                               # placement order; D = sum_k W[k, n(k)]
-            sh = share[order]
-            dbar = np.divide(self.W, sh[:, None], out=np.zeros_like(self.W), where=sh[:, None] > 0)
-            self._lat_obs = np.concatenate([(dbar / LAT.D_CAP_KM).ravel(), sh]).astype(np.float32)
+            self.W, self._lat_obs = W, lat_obs
         self.t = 0
         self.placed = np.zeros(self.M, dtype=bool)
         self.legal_ru = 0.0
@@ -276,7 +288,7 @@ class PlacementEnv(gym.Env):
 
     # ── constraints ─────────────────────────────────────────────────────────
     def _conflict(self, n: int, m: int) -> bool:
-        return bool(self.partners[m] & self.hosted[n])
+        return bool(self._block[m, n])                   # == bool(self.partners[m] & self.hosted[n])
 
     def _repair_target(self, m: int, cand: np.ndarray) -> int:
         """Repair: the feasible ECU with the best marginal value of the objective being optimised.
@@ -293,8 +305,7 @@ class PlacementEnv(gym.Env):
         return int(cand[int(np.argmax(j))])
 
     def _feasible(self, m: int) -> np.ndarray:
-        return np.array([self.remaining[n] >= self.e[m] and not self._conflict(n, m)
-                         for n in range(self.N)], dtype=bool)
+        return (self.remaining >= self.e[m]) & ~self._block[m]
 
     def action_masks(self) -> np.ndarray:
         if self.t >= self.M or self.mechanism != "mask":
@@ -502,6 +513,7 @@ class PlacementEnv(gym.Env):
         self.conflict_violations += conf_v
         self.remaining[a] -= self.e[m]
         self.hosted[a].add(m)
+        self._block[self._partner_idx[m], a] = True
         self._assign[m] = a + 1
         self.exec_ru += float(self.e[m] / self.c[a])
         self.exec_ecus.add(a)
