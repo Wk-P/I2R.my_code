@@ -292,7 +292,8 @@ def lam_max_json(v: float):
 
 
 def checkpoint_callback(steps: list[int], run_dir: Path, exp_id: str, lam_fn=None, lam_max: float = C.LAMBDA_MAX):
-    """v4.4.15: save the model the first time num_timesteps reaches each of `steps`.
+    """v4.4.15: save the model the first time num_timesteps reaches each of `steps`, counted from the run's own start
+    (a resumed run starts at the loaded model's num_timesteps; its checkpoints were all saved at once before).
     v4.5.4: with lam_fn (Lagrange), also record the dual variable at each checkpoint in ckpt_lambda.json,
     since the policy reads lambda from its observation and must be evaluated with the value it was trained at."""
     from stable_baselines3.common.callbacks import BaseCallback
@@ -301,9 +302,13 @@ def checkpoint_callback(steps: list[int], run_dir: Path, exp_id: str, lam_fn=Non
         def __init__(self):
             super().__init__()
             self.todo = list(steps)
+            self.t0 = 0
+
+        def _on_training_start(self) -> None:
+            self.t0 = self.num_timesteps
 
         def _on_step(self) -> bool:
-            while self.todo and self.num_timesteps >= self.todo[0]:
+            while self.todo and self.num_timesteps - self.t0 >= self.todo[0]:
                 step = self.todo.pop(0)
                 self.model.save(str(run_dir / f"ckpt_{step}_{exp_id}"))
                 if lam_fn is not None:

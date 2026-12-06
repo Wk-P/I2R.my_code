@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-set evaluation of trained Mask PPO models: greedy decoding and best-of-N sampling (inference only).
+"""Test-set evaluation of trained latency-study models (every algorithm): greedy decoding and best-of-N sampling (inference only).
 
     .venv/bin/python src/scripts/latency_test_sample.py --runs results/speed_15m/lt/mask_ppo/79c16daf ... \
         [--n 1000] [--samples 16,64] [--workers 24] [--out results/test_sample/lt.json]
@@ -9,6 +9,9 @@ Per instance of data/testset_v6.0.4 (exact solutions of every objective, all pro
 instance). best-of-N keeps, among the first N samples, the complete placements (every service placed, no violation,
 no EXIT) and takes the one with the best value of the run's objective (ar: AR; lat: lowest D; joint: J). Gaps as in
 latency_ckpt_eval.py: over the instances completed, relative to the exact solution of the same objective.
+
+The greedy result is also stored next to the run as test_eval.json (docs/data_spec.md §3.2), one entry per evaluated
+model (final model: "final", a checkpoint: its step), which the panel shows as the run's test result.
 """
 from __future__ import annotations
 
@@ -35,12 +38,12 @@ def _init(model_path: str, algo: str, scen: str, obj: str, n: int):
     torch.set_num_threads(1)
     import latency_rl_eval as E
     from paper_rl import latency as LAT
-    from paper_rl.env import PlacementEnv
     insts = json.loads((ROOT / "data" / E.SETS["test"][0] / f"{scen}.json").read_text())[:n]
     sc = json.loads(LAT.SCALES_FILE.read_text())[scen]
-    _M.update(model=E.load_model(model_path, "cpu", algo), torch=torch, LAT=LAT, sc=sc, obj=obj,
-              env=PlacementEnv(insts, "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                               objective=obj, lat_scen=scen, lat_set=E.SETS["test"][1], lat_scale=sc))
+    model = E.load_model(model_path, "cpu", algo)
+    env = E.policy_env(insts, algo, model_path, objective=obj, lat_scen=scen, lat_set=E.SETS["test"][1], lat_scale=sc)
+    _M.update(model=model, env=env, torch=torch, LAT=LAT, sc=sc, obj=obj,      # every algorithm, as latency_rl_eval
+              masked=env.mechanism == "mask" and type(model).__name__ == "MaskablePPO")
 
 
 def _roll(idx: int, det: bool) -> tuple | None:
@@ -49,7 +52,8 @@ def _roll(idx: int, det: bool) -> tuple | None:
     obs, _ = env.reset()
     done = False
     while not done:
-        a, _ = model.predict(obs, deterministic=det, action_masks=env.action_masks())
+        kw = {"action_masks": env.action_masks()} if _M["masked"] else {}
+        a, _ = model.predict(obs, deterministic=det, **kw)
         obs, _, done, _, info = env.step(int(a))
     ok = (info["valid_placed"] == env.M and not info["exited"] and info["capacity_violations"] == 0
           and info["conflict_violations"] == 0)
@@ -79,16 +83,32 @@ def summarize(res: list, ex: dict, obj: str, LAT, sc) -> dict:
     scheme = LAT.SCHEME[obj]
     out = {}
     for key in [k for k in res[0] if k != "sample_ok_rate"]:
-        rows = [(r[key], ex[(i, scheme)], ex[(i, "AR-only")]) for i, r in enumerate(res) if r[key] is not None]
-        a = np.array([(x[0], x[1], e["AR"], e["D_km"], b["AR"]) for x, e, b in rows]) if rows else np.zeros((0, 5))
+        rows = [(r[key], ex[(i, scheme)], ex[(i, "AR-only")], ex[(i, "Latency-only")]) for i, r in enumerate(res) if r[key] is not None]
+        a = np.array([(x[0], x[1], e["AR"], e["D_km"], b["AR"], q["D_km"]) for x, e, b, q in rows]) if rows else np.zeros((0, 6))
         J = lambda ar, d: np.array([LAT.score(x, y, sc) for x, y in zip(ar, d)])
         m = lambda v: round(float(v.mean()), 4) if len(v) else None
         out[key] = {"completion": round(len(rows) / len(res), 4), "ar_gap": m((a[:, 2] - a[:, 0]) / a[:, 2]),
                     "lat_gap": m((a[:, 1] - a[:, 3]) / a[:, 3]), "ar_gap_best": m((a[:, 4] - a[:, 0]) / a[:, 4]),
+                    "lat_gap_best": m((a[:, 1] - a[:, 5]) / a[:, 5]),
                     "j_gap": m(J(a[:, 2], a[:, 3]) - J(a[:, 0], a[:, 1])),
                     "ar_gap_le5": round(float(((a[:, 2] - a[:, 0]) / a[:, 2] <= 0.05).mean()), 4) if len(a) else None}
     out["sample_ok_rate"] = round(float(np.mean([r["sample_ok_rate"] for r in res])), 4)
     return out
+
+
+def store(rdir: Path, step: str, s: dict, ks: list) -> None:
+    """Greedy result of one model into <run>/test_eval.json: {"schema": 1, "set", "n", "objective", "scenario",
+    "evals": {"final" | "<step>": {completion, ar_gap, lat_gap, j_gap, ar_gap_best, lat_gap_best, ar_gap_le5,
+    model, seconds, evaluated_at}}}. Gaps against the exact solution of the run's objective (joint: Combined)."""
+    import latency_rl_eval as E
+    p = rdir / "test_eval.json"
+    d = json.loads(p.read_text()) if p.exists() else {}
+    d.update(schema=1, set=E.SETS["test"][0], n=s["n"], objective=s["objective"], scenario=s["scenario"])
+    d.setdefault("evals", {})[step] = {**s["greedy"], "model": s["model"], "seconds": s["seconds"],
+                                       "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if any(k != 1 for k in ks):
+        d["evals"][step]["best_of"] = {f"best{k}": s[f"best{k}"] for k in ks}    # diagnostic only, not the result
+    p.write_text(json.dumps(d, indent=1))
 
 
 def main():
@@ -120,6 +140,7 @@ def main():
         s = summarize(per, ex, obj, LAT, sc)
         s.update(model=str(model.relative_to(ROOT)), objective=obj, scenario=scen, n=a.n, seconds=round(time.time() - t0))
         allres[rd] = s
+        store(rdir, rd.split("@")[1].removeprefix("ckpt_") if "@" in rd else "final", s, ks)
         out_p.write_text(json.dumps(allres, indent=1))
         print(f"{rd} ({obj}) {s['seconds']} s", flush=True)
         for k in ["greedy", *[f"best{k}" for k in ks]]:
