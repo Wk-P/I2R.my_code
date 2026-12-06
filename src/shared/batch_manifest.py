@@ -195,6 +195,13 @@ class TrainingBatch:
 
     def _write(self) -> None:
         self.m["updated_at"] = _now()
+        if "description" not in self.m and self.path.exists():   # written by hand / later (docs/data_spec.md §2): keep it
+            try:
+                d = json.loads(self.path.read_text(encoding="utf-8")).get("description")
+            except (OSError, ValueError):
+                d = None
+            if d:
+                self.m["description"] = d
         bad = validate(self.m)
         if bad:
             raise ValueError(f"logs/{self.batch}/manifest.json breaks docs/data_spec.md: " + "; ".join(bad))

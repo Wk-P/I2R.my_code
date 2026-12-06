@@ -45,6 +45,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
   "driver_pid": 12345,
   "created_at": "2026-10-14T09:00:00",
   "title": {"zh": "...", "en": "..."},
+  "description": {"zh": "...", "en": "..."},
 
   "RL_algorithm": ["PPO", "DQN", "DDQN"],
   "strategies": ["unconstraint", "lagrangian", "maskable", "repair"],
@@ -92,6 +93,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 6. 驱动用 `driver_script`（相对仓库根的路径）配合 `driver_pid`，看板凭这两项判断驱动是否还在运行；只写 `driver_pid` 是错误。
 7. smoke 批次：`purpose: "smoke"`，批次名以 `_smoke` 结尾；数据写 `results/smoke/`，报告写 `logs/<批次名>/report/`。
 8. 报告目录（正式批次 `paper_contents/v<版本>/`）除 `report.md` / `report.en.md` 外，还有给看板画图的 `report_data.json`（学习曲线、计时）和 `lam_sweep_<算法>.json`（λ_max 扫描）。
+9. `description`（中英文）：批次的详细说明——目的、设置、变体、对照、结论，可在训练后补写或更新；结果页点进批次时显示在矩阵上方。`TrainingBatch` 写 manifest 时保留磁盘上已有的 `description`。
 
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
 
