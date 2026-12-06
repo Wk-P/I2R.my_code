@@ -78,7 +78,7 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
                 gae_lambda: float | None = None, lr: float | None = None, ent_coef: float | None = None,
                 glob_std: bool = False, separate: bool = False, pair_head: bool = False, group_k: int = 0,
                 plan: bool = False, plan_decay: bool = False, glob3: bool = False, eps_frac: float | None = None,
-                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None, lat_in: bool = False, fast: tuple = ()):
+                n_epochs: int | None = None, target_kl: float | None = None, hp: dict | None = None, lat_in: bool = False, fast: tuple = (), net_kw: dict | None = None):
     if learner == "ppo":
         kw = dict(policy="MlpPolicy", env=env, learning_rate=C.PPO_LR if lr is None else lr, n_steps=C.PPO_N_STEPS,
                   batch_size=C.PPO_BATCH_SIZE, n_epochs=C.PPO_N_EPOCHS if n_epochs is None else n_epochs, target_kl=target_kl, gamma=C.PPO_GAMMA if gamma is None else gamma,
@@ -91,7 +91,7 @@ def build_model(learner: str, mech: str, env, seed: int, n: int, gamma: float | 
             from paper_rl.graph_policy import GraphMaskablePolicy
             kw.update(policy=GraphMaskablePolicy, policy_kwargs=dict(n_ecu=n, n_svc=m, glob_std=glob_std, separate=separate, pair_head=pair_head, plan=plan, plan_decay=plan_decay, glob3=glob3,
                                                                   lam_in=mech == "lagrange", mask_logits=mech == "mask",
-                                                                  feas_in=True, lat_in=lat_in, fast_dist="noval" in fast))
+                                                                  feas_in=True, lat_in=lat_in, fast_dist="noval" in fast, **(net_kw or {})))
         if mech == "mask" and "gpubuf" in fast and not group_k and net == "graph":   # v6.2.0: rollout uploaded once per update
             from paper_rl.fast_ppo import GpuMaskableRolloutBuffer
             kw.update(rollout_buffer_class=GpuMaskableRolloutBuffer)
@@ -488,6 +488,9 @@ def main():
     ap.add_argument("--gae-lambda", type=float, default=None,   # v4.4.4; default: PPO_GAE_LAMBDA in config
                     help="GAE lambda for PPO (1 = Monte-Carlo return minus V(s))")
     ap.add_argument("--lr", type=float, default=None, help="v4.4.5: PPO learning rate (default PPO_LR in config)")
+    ap.add_argument("--d", type=int, default=None, help="v7.1.0: graph net width (default 128)")
+    ap.add_argument("--layers", type=int, default=None, help="v7.1.0: graph net attention layers (default 3)")
+    ap.add_argument("--heads", type=int, default=None, help="v7.1.0: graph net attention heads (default 4)")
     ap.add_argument("--anneal", default="", help="v7.1.0: PPO, comma list of lr / ent: anneal the learning rate / entropy coefficient linearly to 0 over --steps")
     ap.add_argument("--fast", default=os.environ.get("FAST_PPO", "noval,gpubuf"), help="v6.2.0: comma list of speedups that keep the learning process bit for bit (A/B 2026-12-06: -8%% wall alone, -4%% with 4 runs under MPS): noval (no distribution argument checks), gpubuf (rollout uploaded once per update; graph Mask PPO only). Default both; 'none' = off")
     ap.add_argument("--ent-coef", type=float, default=None, help="v4.4.5: PPO entropy coefficient (default PPO_ENT_COEF)")
@@ -610,7 +613,8 @@ def main():
     else:
         model = build_model(learner, mech, venv, a.seed, n, gamma, a.exit_action, m, a.action, a.net, a.device, a.gae_lambda, a.lr, a.ent_coef, a.glob_std, a.separate_critic, a.pair_head, a.group_k, a.plan, a.plan_decay, a.glob3,
                             None if a.eps_steps is None else min(1.0, a.eps_steps / a.steps), a.n_epochs, a.target_kl,
-                            json.loads(a.hp) if a.hp else None, lat_in=bool(a.objective), fast=tuple(a.fast.split(",")) if a.fast not in ("", "none") else ())
+                            json.loads(a.hp) if a.hp else None, lat_in=bool(a.objective), fast=tuple(a.fast.split(",")) if a.fast not in ("", "none") else (),
+                            net_kw={k: v for k, v in (("d", a.d), ("layers", a.layers), ("heads", a.heads)) if v is not None})
     bc_info = None
     if a.bc:                                            # v4.4.2: behaviour cloning on ILP optima, then PPO
         assert learner == "ppo" and mech == "mask" and a.action == "ecu", "--bc: Mask PPO, ECU action only"
@@ -711,7 +715,7 @@ def main():
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,
             "lr": C.PPO_LR if a.lr is None else a.lr,
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,
-            "anneal": a.anneal or None,
+            "anneal": a.anneal or None, "net_size": {"d": a.d or 128, "layers": a.layers or 3, "heads": a.heads or 4},
             "n_epochs": C.PPO_N_EPOCHS if a.n_epochs is None else a.n_epochs, "target_kl": a.target_kl} if learner == "ppo" else {}),
         "hp": json.loads(a.hp) if a.hp else None, "val": val_summary(ev),
         "objective": a.objective, "lat_scales": (a.lat_scales or "results/latency_ar_study/scales.json") if a.objective else None,
