@@ -163,9 +163,10 @@ def scale_reward(env, scale: float):
 def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start: int = 0, lam_max: float = C.LAMBDA_MAX,
                   lam_update: str = "linear", lam_lr: float = C.LAMBDA_LR, lam_cost: str = "behavior",
                   greedy_env=None, n_greedy: int = 100, lam_init: float = C.LAMBDA_INIT, lam_target: float = C.LAMBDA_TARGET,
-                  lam_window: str = "episodes", count=None):
+                  lam_window: str = "episodes", count=None, lat_scale: dict | None = None):
     from stable_baselines3.common.callbacks import BaseCallback
     from shared.paths import write_progress
+    from paper_rl import latency as LAT
 
     class Cb(BaseCallback):
         def _n(self) -> int:
@@ -174,7 +175,8 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
 
         def __init__(self):
             super().__init__()
-            self.rows = []          # (timestep, reward, ar, success, valid, cap>0, conf>0, lambda, exited (v5.0.0))
+            self.rows = []          # (timestep, reward, ar, success, valid, cap>0, conf>0, lambda, exited (v5.0.0),
+                                    #  d_km, J (v7.1: of a complete placement, nan otherwise; J nan without lat_scale))
             self.lam = lam_init
             self._adam = None
             if lam_update == "adam":    # v5.0.3.7: OmniSafe PPOLag style, lambda a parameter, loss -lambda (J_C - d), Adam, lambda >= 0
@@ -227,9 +229,12 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
                 if "episode" not in info:
                     continue
                 success = info["valid_placed"] == self.training_env.get_attr("M", 0)[0]
+                ok = success and not info["exited"] and "d_km" in info
+                d = float(info["d_km"]) if ok else float("nan")
+                j = float(LAT.score(info["ar"], d, lat_scale)) if ok and lat_scale else float("nan")
                 self.rows.append((self._n(), float(info["episode"]["r"]), info["ar"], int(success),
                                   info["valid_placed"], int(info["capacity_violations"] > 0),
-                                  int(info["conflict_violations"] > 0), self.lam, int(info["exited"])))
+                                  int(info["conflict_violations"] > 0), self.lam, int(info["exited"]), d, j))
                 if mech == "lagrange":
                     self._dual(info["cost_ep"])
             n_now = self._n()
@@ -426,8 +431,11 @@ def curve_history(run_dir: Path) -> tuple[list, list[int]]:
 
 
 def plot_curve(rows, ar_star, path: Path, title: str, history: tuple[list, list[int]] | None = None,
-               x_max: float | None = None) -> None:
-    """x_max: total training steps (resumed history included); the step axis is fixed to [0, x_max]."""
+               x_max: float | None = None, objective: str | None = None, ckpt: list[dict] | None = None) -> None:
+    """x_max: total training steps (resumed history included); the step axis is fixed to [0, x_max].
+    objective (v7.1): the quality panels follow the run's objective -- ar: AR; lat: request-weighted distance D;
+    joint: AR, D and J. D and J are training means over complete placements; ckpt (ckpt_eval.json "steps") adds the
+    validation-set D / J / AR of each checkpoint as markers -- the only D / J of runs logged before v7.1."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -440,17 +448,43 @@ def plot_curve(rows, ar_star, path: Path, title: str, history: tuple[list, list[
     w = max(1, min(C.SMOOTH_W, len(a) // 10))
     sm = lambda y: moving_avg(y, w)[0]                  # trailing mean: the curve starts at the first episode
     ts = a[:, 0]
-    fig, ax = plt.subplots(4, 1, figsize=(10, 12), sharex=True)
+    def sm_ok(col):                                     # trailing mean over the rows that carry the value (not nan)
+        v = np.array([(r[0], r[col]) for r in rows if len(r) > col and r[col] == r[col]], dtype=float)
+        return (v[:, 0], moving_avg(v[:, 1], max(1, min(w, len(v) // 10 or 1)))[0]) if len(v) else None
+    quality = {"ar": ["ar"], "lat": ["d"], "joint": ["ar", "d", "j"]}.get(objective, ["ar"])
+    ck = sorted((c for c in (ckpt or []) if c.get("d_km") is not None), key=lambda c: c["step"])
+    quality = [q for q in quality if q == "ar" or ck or sm_ok(9 if q == "d" else 10) is not None]
+    nq = len(quality)
+    fig, ax = plt.subplots(3 + nq, 1, figsize=(10, 3 * (3 + nq)), sharex=True)
     ax[0].plot(ts, sm(a[:, 1]), color="steelblue"); ax[0].set_ylabel("Episode reward")
-    ax[1].plot(ts, sm(a[:, 2]), color="seagreen", label="AR")
-    ax[1].axhline(ar_star, color="red", ls="--", label=f"ILP AR* = {ar_star:.4f}"); ax[1].set_ylabel("AR"); ax[1].legend()
-    ax[2].plot(ts, sm(a[:, 3]), color="mediumseagreen"); ax[2].set_ylabel("success_rate"); ax[2].set_ylim(-0.02, 1.02)
-    ax[3].plot(ts, sm(a[:, 5]), color="tomato", label="capacity violation")
-    ax[3].plot(ts, sm(a[:, 6]), color="darkorange", label="privacy violation")
+    for k, q in enumerate(quality, 1):
+        if q == "ar":
+            ax[k].plot(ts, sm(a[:, 2]), color="seagreen", label="AR")
+            if objective in (None, "ar"):               # ar_star is the AR-only optimum: a reference for AR runs only
+                ax[k].axhline(ar_star, color="red", ls="--", label=f"ILP AR* = {ar_star:.4f}")
+            ax[k].set_ylabel("AR")
+        else:
+            tr = sm_ok(9 if q == "d" else 10)
+            if tr is not None:
+                ax[k].plot(*tr, color="slateblue" if q == "d" else "teal",
+                           label="D (km, complete placements)" if q == "d" else "J (complete placements)")
+            ax[k].set_ylabel("D (km)" if q == "d" else "J")
+        key = {"ar": "ar", "d": "d_km", "j": "j"}[q]
+        if ck:
+            ax[k].plot([c["step"] for c in ck], [c[key] for c in ck], "o-", color="black", ms=4, lw=1,
+                       label=f"checkpoint, validation set (n={ck[0].get('n')})")
+            if (objective, q) in (("lat", "d"), ("joint", "j")):    # exact_* = ILP of the run's own objective
+                ref = float(np.mean([c["exact_d_km" if q == "d" else "exact_j"] for c in ck]))
+                ax[k].axhline(ref, color="red", ls="--", label=f"ILP, validation set = {ref:.3f}")
+        ax[k].legend()
+    ax[nq + 1].plot(ts, sm(a[:, 3]), color="mediumseagreen"); ax[nq + 1].set_ylabel("success_rate"); ax[nq + 1].set_ylim(-0.02, 1.02)
+    ax = list(ax)
+    ax[-1].plot(ts, sm(a[:, 5]), color="tomato", label="capacity violation")
+    ax[-1].plot(ts, sm(a[:, 6]), color="darkorange", label="privacy violation")
     ex = np.array([(r[0], r[8]) for r in rows if len(r) > 8], dtype=float)   # v5.0.0: EXIT (Maskable), rows that record it
     if len(ex) and ex[:, 1].any():
-        ax[3].plot(ex[:, 0], moving_avg(ex[:, 1], w)[0], color="purple", label="EXIT")
-    ax[3].set_ylabel("violation / EXIT rate"); ax[3].set_ylim(-0.02, 1.02); ax[3].legend(); ax[3].set_xlabel("training steps")
+        ax[-1].plot(ex[:, 0], moving_avg(ex[:, 1], w)[0], color="purple", label="EXIT")
+    ax[-1].set_ylabel("violation / EXIT rate"); ax[-1].set_ylim(-0.02, 1.02); ax[-1].legend(); ax[-1].set_xlabel("training steps")
     for x in ax:
         x.grid(alpha=0.3)
         x.set_xlim(0, x_max if x_max else max(float(ts[-1]), 1.0))   # step axis: 0 .. total steps
@@ -690,7 +724,8 @@ def main():
         count = functools.partial(step_count, budget="env")
     cb = main_cb = make_callback(mech, start + a.steps, outdir, exp_id, start, a.lambda_max, a.lambda_update, a.lambda_lr,
                                  a.lambda_cost, greedy_env, a.lambda_eval_episodes,
-                                 a.lambda_init, a.lambda_target, a.lambda_window, count)
+                                 a.lambda_init, a.lambda_target, a.lambda_window, count,
+                                 lat_scale if a.objective else None)
     extra = []
     if a.grad_diag:                                     # v4.4.8: actor / critic gradient conflict on the encoder
         assert a.net == "graph" and not a.separate_critic, "--grad-diag: shared graph encoder only"
@@ -806,7 +841,7 @@ def main():
     with open(run_dir / "training_curve.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["timestep", "episode_reward", "episode_ar", "episode_success", "episode_valid_placed",
-                    "episode_cap_violated", "episode_conflict_violated", "lambda", "episode_exited"])
+                    "episode_cap_violated", "episode_conflict_violated", "lambda", "episode_exited", "episode_d_km", "episode_j"])
         w.writerows(cb.rows)
     if mech == "lagrange":                              # v5.0.3.3: one row per lambda update
         with open(run_dir / "lambda_updates.csv", "w", newline="") as f:
@@ -814,9 +849,9 @@ def main():
             w.writerow(["episode", "timestep", "jc_behavior", "jc_used", "lambda"])
             w.writerows(cb.dual_rows)
     plot_curve(cb.rows, ilp_ar, run_dir / "training_curve.png",
-               f"{algo_label(a.algo)} — {a.scen.upper()} — reward={a.reward} — {start + a.steps:,} steps"
+               f"{algo_label(a.algo)} — {a.scen.upper()} — " + (f"objective={a.objective} — " if a.objective else "") + f"reward={a.reward} — {start + a.steps:,} steps"
                + (f" (resumed at {start:,})" if resumed else ""), history=curve_history(run_dir) if resumed else None,
-               x_max=start + a.steps)
+               x_max=start + a.steps, objective=a.objective)
     print(f"  saved -> {run_dir}", flush=True)
 
 

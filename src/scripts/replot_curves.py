@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Redraw training_curve.png of finished paper_rl runs from training_curve.csv + results.json (2026-10-11:
-step axis fixed to [0, total steps], trailing-mean smoothing that starts at the first episode).
+step axis fixed to [0, total steps], trailing-mean smoothing that starts at the first episode; v7.1: quality panels
+follow the run's objective -- AR / D / AR+D+J -- with ckpt_eval.json's validation points).
     .venv/bin/python src/scripts/replot_curves.py [--since 2026-10-01]
 """
 import argparse
@@ -22,10 +23,11 @@ def one(d: Path):
             rows = [tuple(float(x) for x in row) for row in list(csv.reader(f))[1:]]
         tr, res = r["training"], r.get("resumed")
         start = int(res["at_step"]) if res else 0
-        title = (f"{algo_label(r['algo'])} — {r['scenario'].upper()} — reward={r['reward_mode']} — {tr['total_steps']:,} steps"
+        title = (f"{algo_label(r["algo"])} — {r["scenario"].upper()} — " + (f"objective={r["objective"]} — " if r.get("objective") else "") + f"reward={r["reward_mode"]} — {tr['total_steps']:,} steps"
                  + (f" (resumed at {start:,})" if res else ""))
+        ck = json.loads((d / "ckpt_eval.json").read_text())["steps"] if (d / "ckpt_eval.json").exists() else None
         plot_curve(rows, r["ilp"]["ar"], d / "training_curve.png", title, history=curve_history(d) if res else None,
-                   x_max=tr["total_steps"])
+                   x_max=tr["total_steps"], objective=r.get("objective"), ckpt=ck)
         return None
     except Exception as e:
         return f"{d}: {e}"
@@ -34,9 +36,10 @@ def one(d: Path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="")
+    ap.add_argument("--under", default="", help="only runs below this results/ subdirectory, e.g. latency_full_25m")
     a = ap.parse_args()
     dirs = []
-    for p in (ROOT / "results").rglob("training_curve.csv"):
+    for p in (ROOT / "results" / a.under).rglob("training_curve.csv"):
         try:
             r = json.loads((p.parent / "results.json").read_text())
         except (OSError, json.JSONDecodeError):

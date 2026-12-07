@@ -230,7 +230,8 @@ class BranchMaskablePPO(MaskablePPO):
             total += nr * K
             ep_r = RW.sum(0).cpu().numpy()
             ar, valid, ex = tb._ar(s).cpu().numpy(), s["valid"].cpu().numpy(), s["exited"].cpu().numpy()
-            infos = [{"episode": {"r": float(ep_r[g]), "l": T}, "ar": float(ar[g]), "valid_placed": int(valid[g]),
+            dkm = s["d_legal"].cpu().numpy()
+            infos = [{"episode": {"r": float(ep_r[g]), "l": T}, "ar": float(ar[g]), "d_km": float(dkm[g]), "valid_placed": int(valid[g]),
                       "capacity_violations": 0, "conflict_violations": 0, "exited": bool(ex[g]), "cost_ep": 0}
                      for g in range(G)]
             self.num_timesteps = base + min(total, target)
