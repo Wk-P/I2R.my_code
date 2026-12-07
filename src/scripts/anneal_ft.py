@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--batch", required=True)
     ap.add_argument("--parallel", type=int, default=16)
     ap.add_argument("--checkpoints", default="500000,1000000,1500000")
+    ap.add_argument("--variants", default=",".join(VARIANTS), help="subset of " + ",".join(VARIANTS))
     a = ap.parse_args()
     algo = "mask_ppo"
     mech, learner = split(algo)
@@ -57,14 +58,17 @@ def main():
     jobs = []
     for scen, obj, rdir in cells:
         model = next(iter(sorted((ROOT / rdir).glob("model_*"))))
-        for v, extra in VARIANTS.items():
+        for v in a.variants.split(","):
+            extra = VARIANTS[v]
             eid = new_exp_id()
             run = {"key": f"{learner}_{NAME[mech]}_{obj}_{v}", "role": "main", "group": f"{scen}_{obj}", "depends_on": [],
                    "RL_algorithm": learner.upper(), "strategy": NAME[mech], "seed": 1, "scenario": scen, "dir": algo,
                    "exp_id": eid, "status": "queued", "variant": v,
                    "params": {"objective": obj, "variant": v, "train_args": extra, "resume": str(model.relative_to(ROOT))}}
             tb.put_run(run)
-            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo), *[x.format(scen=scen) for x in BASE],
+            # a resumed --branch-k run counts samples (train.py: --budget env cannot resume / anneal)
+            aa = ["samples" if x == "env" else x for x in algo_args(algo)]
+            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *aa, *[x.format(scen=scen) for x in BASE],
                    "--objective", obj, "--steps", str(a.steps), "--seed", "1", "--device", "cuda",
                    "--resume", str(model), "--checkpoints", a.checkpoints, *extra]
             jobs.append((eid, cmd, logs / f"{scen}_{obj}_{v}.log",

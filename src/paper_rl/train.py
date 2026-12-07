@@ -644,7 +644,12 @@ def main():
     resumed = None
     if a.resume:                                        # v4.4.16: continue a saved run (weights, optimiser, step count)
         src = Path(a.resume) if Path(a.resume).is_absolute() else ROOT / a.resume
-        model = model_class(learner, mech).load(str(src), env=venv, device=a.device)
+        if mech == "mask" and a.branch_k:               # keep branching: model_class() would resume as plain Mask PPO + GAE
+            from paper_rl.branch_ppo import BranchMaskablePPO
+            model = BranchMaskablePPO.load(str(src), env=venv, device=a.device, branch_k=a.branch_k, branch_seed=a.seed,
+                                           branch_impl=a.branch_impl if a.device != "cpu" else "loop")
+        else:
+            model = model_class(learner, mech).load(str(src), env=venv, device=a.device)
         resumed = {"from": str(src.relative_to(ROOT)) if src.is_relative_to(ROOT) else str(src), "at_step": int(model.num_timesteps)}
         print(f"  [resume] {resumed['from']} at step {resumed['at_step']:,}; +{a.steps:,} steps", flush=True)
     else:
