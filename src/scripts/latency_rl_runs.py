@@ -53,6 +53,9 @@ VERSION = "7.0.0"
 # sweep, DQN / DDQN epsilon 1.0 -> 0 over a fixed 2M steps, PPO 6 epochs per update, EXIT only with Masking.
 LAMBDA_MAX = {"ppo": "2", "dqn": "1", "ddqn": "5"}
 EPS_STEPS = "2000000"
+# Mask PPO trains with same-state branching (paper_rl/branch_ppo.py, K = 4) unless --no-branch; --steps then counts
+# environment steps, branch rollouts included (train.py --budget env), the same budget as every other algorithm.
+BRANCH_K = "4"
 NAME = {"none": "unconstrained", "mask": "maskable", "lagrange": "lagrangian", "repair": "repair"}
 
 
@@ -62,11 +65,13 @@ def split(algo: str) -> tuple[str, str]:
     return mech or "none", learner
 
 
-def algo_args(algo: str) -> list[str]:
+def algo_args(algo: str, branch: bool = True) -> list[str]:
     mech, learner = split(algo)
     x = ["--algo", algo]
     if mech == "mask":
         x += ["--exit-action"]
+    if algo == "mask_ppo" and branch:
+        x += ["--branch-k", BRANCH_K, "--budget", "env"]
     if mech == "lagrange":
         x += ["--lambda-max", LAMBDA_MAX[learner]]
     x += ["--n-epochs", "6"] if learner == "ppo" else ["--eps-steps", EPS_STEPS]
@@ -133,7 +138,8 @@ class Manifest:
                   "reward": "ar_pen", "gamma": 1.0, "n_epochs_ppo": 6, "eps_steps_dqn": int(EPS_STEPS),
                   "lambda_max": {split(x)[1].upper(): float(LAMBDA_MAX[split(x)[1]]) for x in algos if split(x)[0] == "lagrange"},
                   "full_episode": True, "exit_action": "maskable",
-                  "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps}
+                  "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps,
+                  "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps"}
         if a.checkpoints:
             params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
         title = old.get("title") or {"zh": a.space, "en": a.space}
@@ -192,6 +198,14 @@ def main() -> None:
                     help='hyperparameter variants, e.g. {"base": [], "lr_half": ["--lr", "1.5e-4"]}: every job runs once '
                          'per variant with these train.py arguments appended (they override algo_args); not with --resume-from')
     ap.add_argument("--no-mps", action="store_true", help="do not use CUDA MPS")
+    ap.add_argument("--no-branch", action="store_true", help="Mask PPO without --branch-k (the plain PPO rollout of earlier batches)")
+    ap.add_argument("--skip-done", action="store_true",
+                    help="skip jobs whose final model is already in results/<space>/runs_seed<s>.json (relaunch after a crash)")
+    ap.add_argument("--exclude", default="", metavar="ALGO:SCEN:OBJ,...",
+                    help="skip these jobs, e.g. ones still running under an earlier driver")
+    ap.add_argument("--adopt", default="", metavar="PID:ALGO:SCEN:OBJ:EXP_ID,...",
+                    help="runs still going under a dead earlier driver (seed = first of --seeds): counted in --parallel, "
+                         "their model recorded from the log when the process exits; also skipped as jobs")
     ap.add_argument("--batch", default=None, help="panel batch name (logs/<batch>/manifest.json); default the space")
     ap.add_argument("--label", default=None, help="short panel label; kept from the manifest when omitted")
     ap.add_argument("--title", default=None, help="panel title (zh); kept from the manifest when omitted")
@@ -213,6 +227,14 @@ def main() -> None:
         sys.exit("--variants cannot be combined with --resume-from")
     jobs = [(al, int(s), sc, o, v) for al in a.algos.split(",") for s in a.seeds.split(",") for sc in a.scen.split(",")
             for o in a.objectives.split(",") for v in variants]
+    adopt = [x.split(":") for x in a.adopt.split(",") if x]
+    excl = {tuple(x.split(":")) for x in a.exclude.split(",") if x} | {(al, sc, o) for _, al, sc, o, _ in adopt}
+    def done(algo, seed, scen, obj, v):
+        path = runs_file(space, algo if not v else f"{algo}_{v}", seed)
+        return bool(path.exists() and json.loads(path.read_text(encoding="utf-8")).get(scen, {}).get(obj))
+    skipped = [j for j in jobs if (j[0], j[2], j[3]) in excl or (a.skip_done and done(*j))]
+    jobs = [j for j in jobs if j not in skipped]
+    print(f"skipped {len(skipped)} jobs (done / excluded), {len(jobs)} to run", flush=True)
     resume = {}
     if a.resume_from:
         missing = []
@@ -237,6 +259,17 @@ def main() -> None:
     for (algo, seed, scen, obj, v), exp_id in plan.items():
         man.set_run(algo, seed, scen, obj, exp_id, "queued", logname(algo, seed, scen, obj, v), v, variants[v] if v else None)
     running, failed = [], []
+    for pid, algo, scen, obj, exp_id in adopt:              # a stand-in for Popen: poll() by pid, return code unknown
+        class Adopted:
+            def __init__(self, pid): self.pid, self.returncode = int(pid), None
+            def poll(self):
+                if self.returncode is None and not Path(f"/proc/{self.pid}").exists():
+                    self.returncode = 0
+                return self.returncode
+        seed = int(a.seeds.split(",")[0])
+        log = logname(algo, seed, scen, obj, None)
+        running.append((Adopted(pid), open(os.devnull), algo, seed, scen, obj, None, log, exp_id))
+        print(f"adopted pid {pid}: {algo} {scen} {obj} seed {seed} exp_id {exp_id}", flush=True)
     t0 = time.time()
     while jobs or running:
         while jobs and len(running) < a.parallel:
@@ -244,7 +277,7 @@ def main() -> None:
             exp_id = plan[job]
             log = logname(algo, seed, scen, obj, v)
             mech, learner = split(algo)
-            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo), *[x.format(scen=scen) for x in BASE],
+            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo, not a.no_branch), *[x.format(scen=scen) for x in BASE],
                    "--objective", obj,
                    "--steps", str(a.steps), "--seed", str(seed), "--device", a.device, *variants[v]]
             if a.checkpoints:

@@ -146,6 +146,13 @@ def model_class(learner: str, mech: str):
     return DoubleDQN if learner == "ddqn" else DQN
 
 
+def step_count(model, budget: str = "env") -> int:
+    """Steps the budget counts: "env" = environment steps (a --branch-k model counts its branch rollouts and prefix
+    replays in model.env_steps; every other learner takes one environment step per training sample), "samples" =
+    training samples (num_timesteps, the counter SB3 compares with total_timesteps)."""
+    return int(getattr(model, "env_steps", model.num_timesteps)) if budget == "env" else int(model.num_timesteps)
+
+
 def scale_reward(env, scale: float):
     """Multiply the learner's reward by `scale` (outside Monitor, which logs the raw reward)."""
     import gymnasium as gym
@@ -156,11 +163,15 @@ def scale_reward(env, scale: float):
 def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start: int = 0, lam_max: float = C.LAMBDA_MAX,
                   lam_update: str = "linear", lam_lr: float = C.LAMBDA_LR, lam_cost: str = "behavior",
                   greedy_env=None, n_greedy: int = 100, lam_init: float = C.LAMBDA_INIT, lam_target: float = C.LAMBDA_TARGET,
-                  lam_window: str = "episodes"):
+                  lam_window: str = "episodes", count=None):
     from stable_baselines3.common.callbacks import BaseCallback
     from shared.paths import write_progress
 
     class Cb(BaseCallback):
+        def _n(self) -> int:
+            """Step counter of the progress log, the training curve and the stop at the budget (step_count)."""
+            return count(self.model) if count else self.num_timesteps
+
         def __init__(self):
             super().__init__()
             self.rows = []          # (timestep, reward, ar, success, valid, cap>0, conf>0, lambda, exited (v5.0.0))
@@ -216,23 +227,27 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
                 if "episode" not in info:
                     continue
                 success = info["valid_placed"] == self.training_env.get_attr("M", 0)[0]
-                self.rows.append((self.num_timesteps, float(info["episode"]["r"]), info["ar"], int(success),
+                self.rows.append((self._n(), float(info["episode"]["r"]), info["ar"], int(success),
                                   info["valid_placed"], int(info["capacity_violations"] > 0),
                                   int(info["conflict_violations"] > 0), self.lam, int(info["exited"])))
                 if mech == "lagrange":
                     self._dual(info["cost_ep"])
-            if self.num_timesteps >= self._next:
+            n_now = self._n()
+            if n_now >= self._next:
                 el = max(time.time() - self._t0, 1e-6)
-                pct = min(100.0, 100.0 * self.num_timesteps / total_steps)
+                pct = min(100.0, 100.0 * n_now / total_steps)
                 last = self.rows[-500:]
                 sr = np.mean([r[3] for r in last]) if last else 0.0
                 lam = f" | lambda={self.lam:.3f}" if mech == "lagrange" else ""
-                print(f"  [train] step={self.num_timesteps:,}/{total_steps:,} ({pct:5.1f}%) | "
-                      f"eps={len(self.rows)} | success(last500)={sr:.3f} | steps/s={(self.num_timesteps - start) / el:,.0f}{lam}",
+                print(f"  [train] step={n_now:,}/{total_steps:,} ({pct:5.1f}%) | "
+                      f"eps={len(self.rows)} | success(last500)={sr:.3f} | steps/s={(n_now - start) / el:,.0f}{lam}",
                       flush=True)
-                write_progress(outdir, step=self.num_timesteps, total_steps=total_steps, pct=round(pct, 1),
+                write_progress(outdir, step=n_now, total_steps=total_steps, pct=round(pct, 1),
                                episodes=len(self.rows), exp_id=exp_id)
-                self._next += C.PROGRESS_LOG_EVERY_STEPS
+                while self._next <= n_now:              # a branch wave can pass several log points
+                    self._next += C.PROGRESS_LOG_EVERY_STEPS
+            if count and n_now >= total_steps:          # budget in environment steps reached (--branch-k)
+                return False
             return True
 
         def _dual(self, cost: float) -> None:
@@ -265,7 +280,7 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
                 e = n - d if lam_update == "linear" else (n - d) / max(n, d, 1e-12)
                 self.lam = float(np.clip(self.lam + lam_lr * e, 0.0, lam_max))
             self.training_env.env_method("set_lambda", self.lam)
-            self.dual_rows.append((self._n_ep, self.num_timesteps, j_beh, n, self.lam))
+            self.dual_rows.append((self._n_ep, self._n(), j_beh, n, self.lam))
 
         def _greedy_jc(self) -> float:
             """v5.0.3.3: J_C of the greedy (epsilon = 0) policy that is deployed and tested, not of the epsilon-greedy
@@ -295,11 +310,12 @@ def lam_max_json(v: float):
     return "none" if v == float("inf") else v
 
 
-def checkpoint_callback(steps: list[int], run_dir: Path, exp_id: str, lam_fn=None, lam_max: float = C.LAMBDA_MAX):
+def checkpoint_callback(steps: list[int], run_dir: Path, exp_id: str, lam_fn=None, lam_max: float = C.LAMBDA_MAX, count=None):
     """v4.4.15: save the model the first time num_timesteps reaches each of `steps`, counted from the run's own start
     (a resumed run starts at the loaded model's num_timesteps; its checkpoints were all saved at once before).
     v4.5.4: with lam_fn (Lagrange), also record the dual variable at each checkpoint in ckpt_lambda.json,
-    since the policy reads lambda from its observation and must be evaluated with the value it was trained at."""
+    since the policy reads lambda from its observation and must be evaluated with the value it was trained at.
+    count: the step counter (step_count; default num_timesteps), so a --branch-k run saves at environment steps."""
     from stable_baselines3.common.callbacks import BaseCallback
 
     class Ckpt(BaseCallback):
@@ -309,10 +325,13 @@ def checkpoint_callback(steps: list[int], run_dir: Path, exp_id: str, lam_fn=Non
             self.t0 = 0
 
         def _on_training_start(self) -> None:
-            self.t0 = self.num_timesteps
+            self.t0 = self._n()
+
+        def _n(self) -> int:
+            return count(self.model) if count else self.num_timesteps
 
         def _on_step(self) -> bool:
-            while self.todo and self.num_timesteps - self.t0 >= self.todo[0]:
+            while self.todo and self._n() - self.t0 >= self.todo[0]:
                 step = self.todo.pop(0)
                 self.model.save(str(run_dir / f"ckpt_{step}_{exp_id}"))
                 if lam_fn is not None:
@@ -539,6 +558,10 @@ def main():
                          "G_k - mean of the other K-1 returns from the same state (paper_rl/branch_ppo.py; 0 = off)")
     ap.add_argument("--branch-impl", default="gpu", choices=("gpu", "loop"),
                     help="--branch-k rollout: gpu = waves on paper_rl.torch_env (bit-identical env on GPU tensors), loop = per-env slots")
+    ap.add_argument("--budget", default="env", choices=("env", "samples"),
+                    help="what --steps / --checkpoints count: env = environment steps (default; with --branch-k every branch "
+                         "rollout step counts, training stops once that many were taken), samples = training samples "
+                         "(num_timesteps; --branch-k runs before this option). Identical for every learner without --branch-k")
     ap.add_argument("--grad-diag", action="store_true",
                     help="v4.4.8: --net graph, shared encoder; log cos(grad L_pi, grad vf_coef*L_V) on the encoder per rollout")
     ap.add_argument("--bc", action="store_true",                # v4.4.2: ILP-demonstration warm start (Mask PPO only)
@@ -656,9 +679,13 @@ def main():
         greedy_env = PlacementEnv(train, mech, a.reward, lam=C.LAMBDA_INIT, rng_seed=a.seed * 1000 + 999, obs_mode=a.obs,
                                   lam_max=a.lambda_max, full_episode=a.full_episode, exit_action=a.exit_action,
                                   action_mode=a.action, order=a.order, order_seed=a.order_seed, **lat_kw("train"))
+    count = None
+    if a.branch_k and a.budget == "env":                # learn() stops at a.steps samples >= a.steps env steps; the callback stops first
+        assert not resumed and not a.anneal and not a.val_every, "--branch-k --budget env: no --resume / --anneal / --val-every"
+        count = functools.partial(step_count, budget="env")
     cb = main_cb = make_callback(mech, start + a.steps, outdir, exp_id, start, a.lambda_max, a.lambda_update, a.lambda_lr,
                                  a.lambda_cost, greedy_env, a.lambda_eval_episodes,
-                                 a.lambda_init, a.lambda_target, a.lambda_window)
+                                 a.lambda_init, a.lambda_target, a.lambda_window, count)
     extra = []
     if a.grad_diag:                                     # v4.4.8: actor / critic gradient conflict on the encoder
         assert a.net == "graph" and not a.separate_critic, "--grad-diag: shared graph encoder only"
@@ -666,7 +693,7 @@ def main():
         extra.append(GradDiagCallback(run_dir / "grad_cos.csv"))
     if a.checkpoints:                                   # v4.4.15: save the model at these step counts
         extra.append(checkpoint_callback(sorted(int(x) for x in a.checkpoints.split(",")), run_dir, exp_id,
-                                         (lambda: main_cb.lam) if mech == "lagrange" else None, a.lambda_max))
+                                         (lambda: main_cb.lam) if mech == "lagrange" else None, a.lambda_max, count))
     if a.val_every:                                     # v6.1.0: intermediate validation for the tuner
         extra.append(val_callback(a.val_every, run_dir / "val_curve.jsonl", lambda mdl: evaluate(
             mdl, test, mech, a.reward, main_cb.lam if mech == "lagrange" else 0.0, learner, a.obs, a.full_episode,
@@ -751,7 +778,9 @@ def main():
             "dead_end_rate": round(float(np.mean([e["dead_end"] for e in ev])), 6),
             "exit_rate": round(float(np.mean([e["exited"] for e in ev])), 6),
         },
-        "training": {"total_steps": start + a.steps, "steps_this_run": a.steps, "n_episodes": len(cb.rows), "train_seconds": round(train_s, 1),
+        "training": {"total_steps": start + a.steps, "steps_this_run": a.steps,
+                     "budget": a.budget if a.branch_k else "env",                  # what --steps counted
+                     "env_steps": step_count(model, "env"), "train_samples": int(model.num_timesteps), "n_episodes": len(cb.rows), "train_seconds": round(train_s, 1),
                      "ar_last50": round(float(np.mean([r[2] for r in cb.rows[-50:]])), 6) if cb.rows else None,
                      **({"final_lambda": round(lam, 6), "lambda_max": lam_max_json(a.lambda_max), "lambda_lr": a.lambda_lr, "lambda_update": a.lambda_update,
                          "lambda_init": a.lambda_init, "lambda_target": a.lambda_target,
