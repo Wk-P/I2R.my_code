@@ -87,6 +87,7 @@ A repair dead end under succ_first / legacy / ar ends the episode with -M(1 - va
 from __future__ import annotations
 
 import random
+from collections import OrderedDict
 
 import gymnasium as gym
 import numpy as np
@@ -157,6 +158,7 @@ def _lat_inputs(inst: dict, scen: str, which: str, idx: int):
 
 class PlacementEnv(gym.Env):
     metadata = {"render_modes": []}
+    STATIC_CACHE = 1024                                     # LRU size of _static per env (40 envs x 1024 x ~20 KB < 1 GB)
 
     def __init__(self, instances: list[dict], mechanism: str = "none",
                  reward_mode: str = "legacy", lam: float = 0.0, rng_seed: int | None = None,
@@ -214,7 +216,7 @@ class PlacementEnv(gym.Env):
         self.observation_space = gym.spaces.Box(-1.0, 1.0 if obs_mode != "raw" else 1e4,
                                                 (obs_dim(self.N, self.M, obs_mode, action_mode, objective) + self.raw_lam,), np.float32)
         self._pairs = np.triu_indices(self.M, k=1)       # (i, j), i < j, in placement order
-        self._static: dict = {}                          # instance index -> _build_static (instances never change)
+        self._static: OrderedDict = OrderedDict()        # instance index -> _build_static, LRU of STATIC_CACHE entries
 
     # ── setup ────────────────────────────────────────────────────────────────
     def set_lambda(self, lam: float) -> None:
@@ -259,8 +261,12 @@ class PlacementEnv(gym.Env):
         inst = self.instances[idx]
         self.inst_idx = idx
         st = self._static.get(idx)
-        if st is None:                                      # per-instance constants, built once per env (same values)
+        if st is None:                                      # per-instance constants (deterministic: a rebuild gives the same values)
             st = self._static[idx] = self._build_static(inst, idx)
+            if len(self._static) > self.STATIC_CACHE:       # bounded: an unbounded cache grew ~20 KB per instance seen
+                self._static.popitem(last=False)
+        else:
+            self._static.move_to_end(idx)
         (self.ar_star, self.order, self.c, self.e, self.sets, self.partners, self.max_cap, self.conflict_pairs,
          self._adj_flat, self._partner_idx, W, lat_obs) = st
         self.c, self.e = self.c.copy(), self.e.copy()
