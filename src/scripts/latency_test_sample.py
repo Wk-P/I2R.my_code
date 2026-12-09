@@ -39,10 +39,10 @@ def _init(model_path: str, algo: str, scen: str, obj: str, n: int):
     import latency_rl_eval as E
     from paper_rl import latency as LAT
     insts = json.loads((ROOT / "data" / E.SETS["test"][0] / f"{scen}.json").read_text())[:n]
-    sc = json.loads(LAT.SCALES_FILE.read_text())[scen]
+    ends = LAT.endpoints(scen, E.SETS["test"][1])
     model = E.load_model(model_path, "cpu", algo)
-    env = E.policy_env(insts, algo, model_path, objective=obj, lat_scen=scen, lat_set=E.SETS["test"][1], lat_scale=sc)
-    _M.update(model=model, env=env, torch=torch, LAT=LAT, sc=sc, obj=obj,      # every algorithm, as latency_rl_eval
+    env = E.policy_env(insts, algo, model_path, objective=obj, lat_scen=scen, lat_set=E.SETS["test"][1])
+    _M.update(model=model, env=env, torch=torch, LAT=LAT, ends=ends, obj=obj,      # every algorithm, as latency_rl_eval
               masked=env.mechanism == "mask" and type(model).__name__ == "MaskablePPO")
 
 
@@ -60,10 +60,10 @@ def _roll(idx: int, det: bool) -> tuple | None:
     return (info["ar"], info["d_km"]) if ok else None
 
 
-def _value(r):
+def _value(r, idx):
     ar, d = r
     o = _M["obj"]
-    return ar if o == "ar" else (-d if o == "lat" else _M["LAT"].score(ar, d, _M["sc"]))
+    return ar if o == "ar" else (-d if o == "lat" else _M["LAT"].j_value(ar, d, _M["ends"][idx]))
 
 
 def _instance(args) -> dict:
@@ -74,18 +74,18 @@ def _instance(args) -> dict:
     out = {"greedy": g}
     for k in ks:
         ok = [s for s in samples[:k] if s is not None]
-        out[f"best{k}"] = max(ok, key=_value) if ok else None
+        out[f"best{k}"] = max(ok, key=lambda r: _value(r, idx)) if ok else None
     out["sample_ok_rate"] = sum(s is not None for s in samples) / kmax
     return out
 
 
-def summarize(res: list, ex: dict, obj: str, LAT, sc) -> dict:
+def summarize(res: list, ex: dict, obj: str, LAT, ends) -> dict:
     scheme = LAT.SCHEME[obj]
     out = {}
     for key in [k for k in res[0] if k != "sample_ok_rate"]:
-        rows = [(r[key], ex[(i, scheme)], ex[(i, "AR-only")], ex[(i, "Latency-only")]) for i, r in enumerate(res) if r[key] is not None]
-        a = np.array([(x[0], x[1], e["AR"], e["D_km"], b["AR"], q["D_km"]) for x, e, b, q in rows]) if rows else np.zeros((0, 6))
-        J = lambda ar, d: np.array([LAT.score(x, y, sc) for x, y in zip(ar, d)])
+        rows = [(r[key], ex[(i, scheme)], ex[(i, "AR-only")], ex[(i, "Latency-only")], i) for i, r in enumerate(res) if r[key] is not None]
+        a = np.array([(x[0], x[1], e["AR"], e["D_km"], b["AR"], q["D_km"]) for x, e, b, q, _ in rows]) if rows else np.zeros((0, 6))
+        J = lambda ar, d: np.array([LAT.j_value(x, y, ends[i]) for x, y, (*_, i) in zip(ar, d, rows)])
         m = lambda v: round(float(v.mean()), 4) if len(v) else None
         out[key] = {"completion": round(len(rows) / len(res), 4), "ar_gap": m((a[:, 2] - a[:, 0]) / a[:, 2]),
                     "lat_gap": m((a[:, 1] - a[:, 3]) / a[:, 3]), "ar_gap_best": m((a[:, 4] - a[:, 0]) / a[:, 4]),
@@ -132,12 +132,12 @@ def main():
         scen, obj, algo = rdir.parts[-3], res["objective"], res["algo"]
         model = next(iter(sorted(rdir.glob((rd.split("@")[1] + "_*") if "@" in rd else "model_*"))))
         ex = E.exact_rows(scen, a.n, "test")
-        sc = json.loads(LAT.SCALES_FILE.read_text())[scen]
+        ends = LAT.endpoints(scen, E.SETS["test"][1])
         t0 = time.time()
         with ProcessPoolExecutor(a.workers, initializer=_init,
                                  initargs=(str(model.relative_to(ROOT)), algo, scen, obj, a.n)) as pool:
             per = list(pool.map(_instance, [(i, max(ks), ks) for i in range(a.n)], chunksize=4))
-        s = summarize(per, ex, obj, LAT, sc)
+        s = summarize(per, ex, obj, LAT, ends)
         s.update(model=str(model.relative_to(ROOT)), objective=obj, scenario=scen, n=a.n, seconds=round(time.time() - t0))
         allres[rd] = s
         store(rdir, rd.split("@")[1].removeprefix("ckpt_") if "@" in rd else "final", s, ks)

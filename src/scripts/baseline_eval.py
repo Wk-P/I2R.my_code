@@ -37,7 +37,7 @@ def run_chunk(job: tuple) -> list[dict]:
     scen, methods, ids = job
     insts = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())
     ex = exact_rows(scen, max(ids) + 1, "test")
-    sc = LAT.load_scales(scen)
+    ends = LAT.endpoints(scen, "test")
     rows = []
     for i in ids:
         inst = insts[i]
@@ -54,10 +54,10 @@ def run_chunk(job: tuple) -> list[dict]:
             r = {"method": meth, "scenario": scen.upper(), "instance": i, "completed": done, "all_placed": placed,
                  "violated": bool(placed and not ev["feasible"]),
                  "AR": round(ev["AR"], 8) if done else "", "D_km": round(ev["D_km"], 8) if done else "",
-                 "J": round(LAT.score(ev["AR"], ev["D_km"], sc), 8) if done else ""}
+                 "J": round(LAT.j_value(ev["AR"], ev["D_km"], ends[i]), 8) if done else ""}
             for s, tag in (("AR-only", "ar"), ("Latency-only", "lat"), ("Combined", "joint")):
                 r[f"exact_{tag}_AR"], r[f"exact_{tag}_D_km"] = ex[(i, s)]["AR"], ex[(i, s)]["D_km"]
-            r["exact_joint_J"] = round(LAT.score(r["exact_joint_AR"], r["exact_joint_D_km"], sc), 8)
+            r["exact_joint_J"] = round(LAT.j_value(r["exact_joint_AR"], r["exact_joint_D_km"], ends[i]), 8)
             r["ms"] = round(ms, 3)
             r["alloc"] = json.dumps(alloc)
             rows.append(r)

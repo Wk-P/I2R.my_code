@@ -81,17 +81,17 @@ def rollout(model, env, idx: int) -> tuple[dict, list[int], float]:
     return info, alloc, ms
 
 
-def objective_value(obj: str, ar: float, d: float, scale: dict) -> float:
-    return ar if obj == "ar" else -d if obj == "lat" else LAT.score(ar, d, scale)
+def objective_value(obj: str, ar: float, d: float, ep) -> float:
+    return ar if obj == "ar" else -d if obj == "lat" else LAT.j_value(ar, d, ep)
 
 
-def gap(obj: str, exact: dict, ar: float, d: float, scale: dict) -> float:
+def gap(obj: str, exact: dict, ar: float, d: float, ep) -> float:
     """exact - policy on the objective, in its natural unit: AR in pp, latency as D in km (policy - exact), J."""
     if obj == "ar":
         return 100 * (exact["AR"] - ar)
     if obj == "lat":
         return d - exact["D_km"]
-    return LAT.score(exact["AR"], exact["D_km"], scale) - LAT.score(ar, d, scale)
+    return LAT.j_value(exact["AR"], exact["D_km"], ep) - LAT.j_value(ar, d, ep)
 
 
 def ci(x: np.ndarray) -> tuple[float, float, float]:
@@ -108,25 +108,37 @@ SETS = {"test": ("testset_v6.0.4", "test", "test"),      # --set: instance file,
 
 
 def exact_rows(scen: str, n: int, which: str = "test") -> dict:
+    """Exact solutions of the first n instances: AR-only / Latency-only = the per-instance J endpoints
+    (results/j_endpoints/<set>_<scen>.jsonl), Combined = max J per instance (combined_<set>_<scen>.jsonl, if solved).
+    {(i, scheme): {"AR", "D_km", "proven", "alloc" (None for the endpoints), "J" (Combined)}}"""
+    seedset = SETS[which][1]
+    ends = LAT.endpoints(scen, seedset)
+    pe = LAT.ENDPOINT_DIR / f"{seedset}_{scen}.jsonl"
+    proven = {r["instance"]: r["proven"] for r in map(json.loads, pe.read_text().splitlines()) if r}
     out = {}
-    with open(ROOT / "results" / "latency_ar_study" / f"{SETS[which][2]}_{scen}.csv", encoding="utf-8") as fh:
-        for r in csv.DictReader(fh):
-            if int(r["instance"]) < n:
-                out[(int(r["instance"]), r["scheme"])] = {"AR": float(r["AR"]), "D_km": float(r["D_km"]),
-                                                          "proven": r["proven_optimal"] == "True", "alloc": json.loads(r["alloc"])}
+    for i in range(min(n, len(ends))):
+        if not np.isfinite(ends[i]).all():
+            continue
+        out[(i, "AR-only")] = {"AR": ends[i, 0], "D_km": ends[i, 1], "proven": proven[i], "alloc": None}
+        out[(i, "Latency-only")] = {"AR": ends[i, 2], "D_km": ends[i, 3], "proven": proven[i], "alloc": None}
+    pc = LAT.ENDPOINT_DIR / f"combined_{seedset}_{scen}.jsonl"
+    if pc.exists():
+        for r in map(json.loads, pc.read_text().splitlines()):
+            if r["instance"] < n:
+                out[(r["instance"], "Combined")] = {"AR": r["AR"], "D_km": r["D_km"], "J": r["J"], "proven": r["proven"],
+                                                    "alloc": r["alloc"]}
     return out
 
 
 def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test", algo: str = "mask_ppo") -> None:
-    scales = json.loads(LAT.SCALES_FILE.read_text())
     rows, summ = [], []
     for scen, models in runs.items():
         test = json.loads((ROOT / "data" / SETS[which][0] / f"{scen}.json").read_text())[:n]
         ex = exact_rows(scen, n, which)
-        sc = scales[scen]
+        ends = LAT.endpoints(scen, SETS[which][1])
         for obj, path in models.items():
             model = load_model(path, device, algo)
-            env = policy_env(test, algo, path, objective=obj, lat_scen=scen, lat_set=SETS[which][1], lat_scale=sc)
+            env = policy_env(test, algo, path, objective=obj, lat_scen=scen, lat_set=SETS[which][1])
             rollout(model, env, 0)                                     # warm-up (lazy init, CUDA graphs)
             for i in range(len(test)):
                 info, alloc, ms = rollout(model, env, i)
@@ -140,11 +152,11 @@ def evaluate(runs: dict, n: int, device: str, out: Path, which: str = "test", al
                              "capacity_violated": cap_v, "privacy_violated": priv_v,
                              "AR": round(ar, 8) if done else "", "D_km": round(d, 8) if done else "",
                              "L_prop_us": round(d / V * 1e6, 6) if done else "",
-                             "J": round(LAT.score(ar, d, sc), 8) if done else "",
-                             "value": round(objective_value(obj, ar, d, sc), 8) if done else "",
-                             "exact_AR": e["AR"], "exact_D_km": e["D_km"], "exact_J": round(LAT.score(e["AR"], e["D_km"], sc), 8),
-                             "exact_value": round(objective_value(obj, e["AR"], e["D_km"], sc), 8), "exact_proven": e["proven"],
-                             "gap": round(gap(obj, e, ar, d, sc), 8) if done else "",
+                             "J": round(LAT.j_value(ar, d, ends[i]), 8) if done else "",
+                             "value": round(objective_value(obj, ar, d, ends[i]), 8) if done else "",
+                             "exact_AR": e["AR"], "exact_D_km": e["D_km"], "exact_J": round(LAT.j_value(e["AR"], e["D_km"], ends[i]), 8),
+                             "exact_value": round(objective_value(obj, e["AR"], e["D_km"], ends[i]), 8), "exact_proven": e["proven"],
+                             "gap": round(gap(obj, e, ar, d, ends[i]), 8) if done else "",
                              "same_as_exact": alloc == e["alloc"], "decision_ms": round(ms, 3), "alloc": json.dumps(alloc)})
             rs = [r for r in rows if r["scenario"] == scen.upper() and r["objective"] == obj]
             ok = [r for r in rs if r["completed"]]
@@ -196,8 +208,6 @@ def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 
     nearest ECU b, a and b the two ECUs farthest apart. The exact solution of every scheme and every policy is
     computed under A and B."""
     import latency_ar_study as S
-    scales = json.loads(LAT.SCALES_FILE.read_text())
-    sc = scales[scen]
     inst = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())[idx]
     c, e, conf = inst["ECUs"], inst["SVCs"], [list(s) for s in inst["conflict_sets"]]
     sim = LAT.simulate_inputs(len(c), len(e), LAT.input_seed(scen, "test", idx))
@@ -214,14 +224,16 @@ def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 
         W, _ = LAT.latency_coeffs(d, q)
         ev = lambda al: dict(S.evaluate(al, c, e, conf, W), alloc=al)
         mdl = S.Model(c, e, conf, W)
-        exact = {"ar": S.solve_ar_only(mdl, ev), "lat": S.solve_latency_only(mdl, ev), "joint": S.solve_combined(mdl, ev, sc)}
+        xa, xl = S.solve_ar_only(mdl, ev), S.solve_latency_only(mdl, ev)
+        ep = (xa["AR"], xa["D_km"], xl["AR"], xl["D_km"])            # this variant's own J endpoints
+        exact = {"ar": xa, "lat": xl, "joint": S.solve_combined_j(mdl, ev, ep)}
         var = {"q_region": u, "exact": {}, "policy": {}}
-        x = dict(inst, latency_inputs={"d": d.tolist(), "q": q.tolist()})
+        x = dict(inst, latency_inputs={"d": d.tolist(), "q": q.tolist()}, j_endpoints=ep)
         for obj, r in exact.items():
             var["exact"][obj] = {"alloc": r["alloc"], "AR": r["AR"], "D_km": r["D_km"], "proven": r["proven"],
                                  "on_ecu_a": sum(n == a for n in r["alloc"]), "on_ecu_b": sum(n == b for n in r["alloc"])}
         for obj, path in runs.get(scen, {}).items():
-            env = policy_env([x], algo, path, objective=obj, lat_scen=scen, lat_set="test", lat_scale=sc)
+            env = policy_env([x], algo, path, objective=obj, lat_scen=scen, lat_set="test")
             info, alloc, _ = rollout(load_model(path, device, algo), env, 0)
             var["policy"][obj] = {"alloc": alloc, "completed": info["valid_placed"] == env.M and not info["exited"],
                                   "AR": info["ar"], "D_km": info["d_km"],

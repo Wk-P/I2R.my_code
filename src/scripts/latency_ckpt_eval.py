@@ -7,15 +7,17 @@ solution of the same objective, and write the result next to the run as ckpt_eva
 Runs whose manifest status is "done" are evaluated; a (run, step) already in ckpt_eval.json for the same model file
 (size + mtime) is skipped, so the script can be rerun or left watching (--watch SECONDS) while the batch trains.
 
-Per step, over the instances the policy placed completely (no violation, no EXIT):
-  ar_gap   = (exact AR - AR) / exact AR          relative, against the exact solution of the run's objective
-  lat_gap  = (D - exact D) / exact D             relative (D = request-weighted distance, km; propagation latency = D / v)
-  j_gap    = exact J - J                         absolute (J = AR_norm - L_norm, Combined's objective)
-and, against fixed references (the same for every objective, so ar / lat / joint runs share one axis):
-  ar_gap_best  = (AR-only exact AR - AR) / AR-only exact AR
-  lat_gap_best = (D - Latency-only exact D) / Latency-only exact D
-and completion / violation / EXIT rates over all instances. All gaps are reported for every objective, so a
-Combined run shows its AR and its latency side by side.
+J spec 2 (2026-12-09, paper_rl.latency.j_value): J normalised per instance by its own AR-only / Latency-only exact
+solutions, J = 0.5 AR_norm + 0.5 (1 - L_norm); latency = propagation only (L = D / v, ratios identical in D).
+Per step:
+  completion = completed instances / n                (all instances; no violation, no EXIT)
+  gap        = mean over COMPLETED instances of the per-instance primary gap, against the exact solution of the run's
+               objective: ar (AR* - AR) / AR*, lat (L - L*) / L*, joint J* - J (normalised points, J* = Combined)
+               + gap_median, gap_p90
+  pass_rate  = instances completed with gap <= 5% / n (ALL instances: a failure never passes)
+  ar_gap / lat_gap (joint: vs the instance's AR-only / Latency-only solution), ar_gap_best / lat_gap_best (vs the
+  endpoints, every objective), j / exact_j / j_gap / j_gap_rel (auxiliary, per instance), n_degenerate.
+A file written under an older J spec is renamed <name>.jspec<k>.json and every step is evaluated again.
 """
 from __future__ import annotations
 
@@ -32,6 +34,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src" / "scripts"))
+
+
+SPLIT = os.environ.get("CKPT_SPLIT", "val")   # val | test (set by --split)
+OUT = "ckpt_eval.json" if SPLIT == "val" else f"ckpt_eval_{SPLIT}.json"
+
+
+LAT_J_SPEC = 2          # 2: per-instance endpoints, J = 0.5 AR_norm + 0.5 (1 - L_norm) (2026-12-09); 1 = scenario scales
+TARGET = 0.05           # pass: primary gap <= 5% (ar / lat relative, joint J* - J in normalised points)
 
 
 def model_files(rdir: Path, exp_id: str, total_steps: int) -> list[tuple[int, Path]]:
@@ -62,10 +72,10 @@ def eval_one(job: dict) -> dict:
 
     scen, obj, algo, n = job["scenario"], job["objective"], job["algo"], job["n"]
     t0 = time.time()
-    insts = json.loads((ROOT / "data" / E.SETS["val"][0] / f"{scen}.json").read_text())[:n]
-    ex = E.exact_rows(scen, n, "val")
+    insts = json.loads((ROOT / "data" / E.SETS[SPLIT][0] / f"{scen}.json").read_text())[:n]
+    ex = E.exact_rows(scen, n, SPLIT)
     n = min(n, len(insts), len({i for i, _ in ex}))
-    sc = json.loads(LAT.SCALES_FILE.read_text())[scen]
+    ends = LAT.endpoints(scen, E.SETS[SPLIT][1])
     mech, _ = split_algo(algo)
     kw = {}
     if mech == "lagrange":
@@ -74,32 +84,42 @@ def eval_one(job: dict) -> dict:
     path = Path(job["model"])
     model = E.load_model(str(path.relative_to(ROOT)), "cpu", algo)
     env = PlacementEnv(insts[:n], mech, "ar_pen", obs_mode="raw", full_episode=True, exit_action=mech == "mask",
-                       objective=obj, lat_scen=scen, lat_set=E.SETS["val"][1], lat_scale=sc, **kw)
+                       objective=obj, lat_scen=scen, lat_set=E.SETS[SPLIT][1], **kw)
     E.rollout(model, env, 0)
     ok, viol, exits, cap, priv = [], 0, 0, 0, 0
     for i in range(n):
         info, _, _ = E.rollout(model, env, i)
-        e = ex[(i, LAT.SCHEME[obj])]
         c, p = info["capacity_violations"] > 0, info["conflict_violations"] > 0
         viol += c or p
         cap += c
         priv += p
         exits += bool(info["exited"])
         if info["valid_placed"] == env.M and not info["exited"]:
-            ok.append((info["ar"], info["d_km"], e["AR"], e["D_km"], ex[(i, "AR-only")]["AR"], ex[(i, "Latency-only")]["D_km"]))
-    a = np.array(ok) if ok else np.zeros((0, 6))
-    mean = lambda x: round(float(x.mean()), 6) if len(x) else None
-    J = lambda ar, d: np.array([LAT.score(x, y, sc) for x, y in zip(ar, d)])
-    rec = {"step": job["step"], "file": path.name, "sig": job["sig"], "n": n, "n_completed": len(ok),
-           "completion": round(len(ok) / n, 6), "viol": round(viol / n, 6), "cap_viol": round(cap / n, 6),
-           "priv_viol": round(priv / n, 6), "exit": round(exits / n, 6),
-           "ar": mean(a[:, 0]), "exact_ar": mean(a[:, 2]), "d_km": mean(a[:, 1]), "exact_d_km": mean(a[:, 3]),
-           "ar_gap": mean((a[:, 2] - a[:, 0]) / a[:, 2]) if len(a) else None,
-           "lat_gap": mean((a[:, 1] - a[:, 3]) / a[:, 3]) if len(a) else None,
-           "ar_gap_best": mean((a[:, 4] - a[:, 0]) / a[:, 4]) if len(a) else None,
-           "lat_gap_best": mean((a[:, 1] - a[:, 5]) / a[:, 5]) if len(a) else None,
-           "j": mean(J(a[:, 0], a[:, 1])), "exact_j": mean(J(a[:, 2], a[:, 3])),
-           "j_gap": mean(J(a[:, 2], a[:, 3]) - J(a[:, 0], a[:, 1])) if len(a) else None,
+            ar, d, ep = info["ar"], info["d_km"], ends[i]
+            jx = ex[(i, "Combined")]["J"] if obj == "joint" else float("nan")
+            ok.append((ar, d, ep[0], ep[1], ep[2], ep[3], LAT.j_value(ar, d, ep), jx,
+                       ex[(i, LAT.SCHEME[obj])]["AR"], ex[(i, LAT.SCHEME[obj])]["D_km"], LAT.degenerate(ep)))
+    a = np.array(ok, dtype=float) if ok else np.zeros((0, 11))
+    mean = lambda x: round(float(np.mean(x)), 6) if len(x) else None
+    q = lambda x, p: round(float(np.percentile(x, p)), 6) if len(x) else None
+    ar, d, ar_ar, d_ar, ar_lat, d_lat, j, jx, xar, xd, dg = a.T if len(a) else [np.zeros(0)] * 11
+    # primary gap per instance (completed instances), each against the exact solution of the run's objective:
+    #   ar: (AR* - AR) / AR*   lat: (L - L*) / L*   joint: J* - J (normalised points; J* = Combined, per-instance J)
+    g = (xar - ar) / xar if obj == "ar" else (d - xd) / xd if obj == "lat" else jx - j
+    rec = {"step": job["step"], "file": path.name, "sig": job["sig"], "j_spec": LAT_J_SPEC, "n": n,
+           "n_completed": len(a), "completion": round(len(a) / n, 6), "viol": round(viol / n, 6),
+           "cap_viol": round(cap / n, 6), "priv_viol": round(priv / n, 6), "exit": round(exits / n, 6),
+           # primary: conditional gap on completed instances, and the pass rate over ALL instances
+           "gap": mean(g), "gap_median": q(g, 50), "gap_p90": q(g, 90),
+           "pass_rate": round(float((g <= TARGET).sum()) / n, 6), "target": TARGET,
+           "ar": mean(ar), "d_km": mean(d), "exact_ar": mean(xar), "exact_d_km": mean(xd),
+           "ar_gap": mean((xar - ar) / xar) if obj != "joint" else mean((ar_ar - ar) / ar_ar),
+           "lat_gap": mean((d - xd) / xd) if obj != "joint" else mean((d - d_lat) / d_lat),
+           "ar_gap_best": mean((ar_ar - ar) / ar_ar), "lat_gap_best": mean((d - d_lat) / d_lat),
+           "j": mean(j), "exact_j": mean(jx) if obj == "joint" else None,
+           "j_gap": mean(jx - j) if obj == "joint" else None,
+           "j_gap_rel": mean((jx - j) / jx) if obj == "joint" else None,       # auxiliary, per instance
+           "n_degenerate": int(dg.sum()),
            "lam": job.get("lam"), "eval_seconds": round(time.time() - t0, 1)}
     return {"rdir": job["rdir"], "rec": rec}
 
@@ -114,8 +134,8 @@ def jobs_for(batch: str, n: int) -> list[dict]:
         res = json.loads((rdir / "results.json").read_text()) if (rdir / "results.json").exists() else None
         if res is None:
             continue
-        done = {x["step"]: x.get("sig") for x in (json.loads((rdir / "ckpt_eval.json").read_text())["steps"]
-                                                     if (rdir / "ckpt_eval.json").exists() else [])}
+        done = {x["step"]: x.get("sig") for x in (json.loads((rdir / OUT).read_text())["steps"]
+                                                     if (rdir / OUT).exists() else []) if x.get("j_spec") == LAT_J_SPEC}
         lam_ck = json.loads((rdir / "ckpt_lambda.json").read_text()) if (rdir / "ckpt_lambda.json").exists() else {}
         tr = res.get("training") or {}
         for step, f in model_files(rdir, r["exp_id"], tr.get("total_steps") or man["params"]["steps"]):
@@ -131,8 +151,10 @@ def jobs_for(batch: str, n: int) -> list[dict]:
 
 
 def store(rdir: str, rec: dict, meta: dict) -> None:
-    p = Path(rdir) / "ckpt_eval.json"
-    d = json.loads(p.read_text()) if p.exists() else {"schema": 1, "set": "val", **meta, "steps": []}
+    p = Path(rdir) / OUT
+    if p.exists() and json.loads(p.read_text()).get("j_spec") != LAT_J_SPEC:     # older J spec: keep it aside, start over
+        p.rename(p.with_name(p.stem + f".jspec{json.loads(p.read_text()).get('j_spec', 1)}.json"))
+    d = json.loads(p.read_text()) if p.exists() else {"schema": 1, "set": SPLIT, "j_spec": LAT_J_SPEC, **meta, "steps": []}
     d["steps"] = sorted([x for x in d["steps"] if x["step"] != rec["step"]] + [rec], key=lambda x: x["step"])
     d["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     tmp = p.with_suffix(".tmp")
@@ -165,9 +187,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--batch", required=True)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--split", choices=["val", "test"], default="val", help="test writes ckpt_eval_test.json")
     ap.add_argument("--n", type=int, default=200, help="validation instances (valset_v6.1.0 has exact solutions for 200)")
     ap.add_argument("--watch", type=int, default=0, help="rescan every SECONDS until the batch has no queued/running run")
     a = ap.parse_args()
+    global SPLIT, OUT
+    SPLIT, OUT = a.split, ("ckpt_eval.json" if a.split == "val" else f"ckpt_eval_{a.split}.json")
+    os.environ["CKPT_SPLIT"] = SPLIT                          # spawned workers re-import the module
     while True:
         run_once(a.batch, a.workers, a.n)
         if not a.watch:

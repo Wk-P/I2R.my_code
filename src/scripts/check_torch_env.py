@@ -30,7 +30,7 @@ def main():
         insts = json.loads((ROOT / "results" / "sup_diag" / f"{scen}.json").read_text())[:a.pool]
         for obj in ("ar", "lat", "joint"):
             env = PlacementEnv(insts, "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                               objective=obj, lat_scen=scen, lat_set="train", lat_scale=LAT.load_scales(scen))
+                               objective=obj, lat_scen=scen, lat_set="train")
             tb = TorchPlacementBatch(env, a.device)
             R = a.episodes
             ks = rng.integers(len(insts), size=R)
@@ -38,7 +38,7 @@ def main():
             envs = []
             for k in ks:
                 e = PlacementEnv(insts, "mask", "ar_pen", obs_mode="raw", full_episode=True, exit_action=True,
-                                 objective=obj, lat_scen=scen, lat_set="train", lat_scale=env.lat_scale)
+                                 objective=obj, lat_scen=scen, lat_set="train")
                 e._static = env._static                    # share the per-instance cache
                 e.use_instance(int(k))
                 envs.append([e, e.reset()[0], False])

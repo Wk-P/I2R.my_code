@@ -165,7 +165,7 @@ class PlacementEnv(gym.Env):
                  obs_mode: str = "base", full_episode: bool = False, exit_action: bool = False,
                  action_mode: str = "ecu", order: str = "desc", order_seed: int = 0,
                  lam_max: float = C.LAMBDA_MAX, objective: str | None = None, lat_scen: str | None = None,
-                 lat_set: str = "train", lat_scale: dict | None = None):
+                 lat_set: str = "train", lat_scale=None):
         super().__init__()
         # v7 (utilisation / latency study): objective None = the original AR problem, unchanged. Otherwise "ar" | "lat" |
         # "joint" (paper_rl.latency): every instance gets its multi-client inputs (seeded by lat_scen, lat_set and its
@@ -176,8 +176,10 @@ class PlacementEnv(gym.Env):
         # the failure branch -(1 - valid / M) is unchanged. Mask + EXIT as before.
         assert objective is None or (objective in LAT.OBJECTIVES and obs_mode == "raw" and reward_mode == "ar_pen"
                                      and action_mode == "ecu" and lat_scen is not None), "objective: raw obs, ar_pen, ECU action"
-        assert objective != "joint" or lat_scale is not None, "joint objective needs the calibration scale"
-        self.objective, self.lat_scen, self.lat_set, self.lat_scale = objective, lat_scen, lat_set, lat_scale
+        # J (joint) is normalised per instance by its own exact endpoints (latency.j_value), read by (lat_scen, lat_set,
+        # index in `instances`) like the latency inputs; the scenario-wide calibration scale is gone
+        assert lat_scale is None, "lat_scale removed: J is normalised per instance (latency.j_value)"
+        self.objective, self.lat_scen, self.lat_set = objective, lat_scen, lat_set
         # v4.4.7: order in which the services are presented -- desc / asc (demand, stable) or
         # random: one fixed permutation per instance, from its content and order_seed, so an
         # instance keeps the same order in training and evaluation regardless of the split.
@@ -242,7 +244,9 @@ class PlacementEnv(gym.Env):
         for m, ps in enumerate(partners):
             adj[m, list(ps)] = 1.0
         partner_idx = [np.array(sorted(ps), dtype=int) for ps in partners]
-        W = lat_obs = None
+        W = lat_obs = ep = None
+        if self.objective == "joint":
+            ep = inst.get("j_endpoints") or LAT.endpoints(self.lat_scen, self.lat_set)[idx]   # own inputs: own endpoints
         if self.objective is not None:
             W0, share = _lat_inputs(inst, self.lat_scen, self.lat_set, idx)
             W = W0[order]                                   # placement order; D = sum_k W[k, n(k)]
@@ -250,7 +254,7 @@ class PlacementEnv(gym.Env):
             dbar = np.divide(W, sh[:, None], out=np.zeros_like(W), where=sh[:, None] > 0)
             lat_obs = np.concatenate([(dbar / LAT.D_CAP_KM).ravel(), sh]).astype(np.float32)
         return (float(inst.get("ar_star", 0.0)), order, c, e, sets, partners, float(c.max()), adj[self._pairs],
-                adj.ravel(), partner_idx, W, lat_obs)
+                adj.ravel(), partner_idx, W, lat_obs, ep)
 
     def _reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -268,7 +272,7 @@ class PlacementEnv(gym.Env):
         else:
             self._static.move_to_end(idx)
         (self.ar_star, self.order, self.c, self.e, self.sets, self.partners, self.max_cap, self.conflict_pairs,
-         self._adj_flat, self._partner_idx, W, lat_obs) = st
+         self._adj_flat, self._partner_idx, W, lat_obs, self.jend) = st
         self.c, self.e = self.c.copy(), self.e.copy()
         self._assign = np.zeros(self.M, dtype=np.float32)   # ECU + 1 of every placed service, updated on placement
         self.remaining = self.c.copy()
@@ -307,7 +311,7 @@ class PlacementEnv(gym.Env):
             return int(cand[np.argmin(self.W[m, cand])])
         k = len(self.legal_ecus)
         ar = [(self.legal_ru + self.e[m] / self.c[n]) / (k + (n not in self.legal_ecus)) for n in cand]
-        j = [LAT.score(x, self.d_legal + self.W[m, n], self.lat_scale) for x, n in zip(ar, cand)]
+        j = [LAT.j_value(x, self.d_legal + self.W[m, n], self.jend) for x, n in zip(ar, cand)]
         return int(cand[int(np.argmax(j))])
 
     def _feasible(self, m: int) -> np.ndarray:
@@ -459,8 +463,8 @@ class PlacementEnv(gym.Env):
         return -self.M * (1.0 - self.valid_placed / self.M)
 
     def _success_reward(self) -> float:
-        if self.objective is not None:                      # v7: AR, 1 - D / D_CAP or normalised J, all in [0, 1]
-            return LAT.success_reward(self.objective, self.ar, self.d_legal, self.lat_scale)
+        if self.objective is not None:                      # AR, 1 - D / D_CAP, or max(J, 0) + eps (J per instance)
+            return LAT.success_reward(self.objective, self.ar, self.d_legal, self.jend)
         if self.reward_mode in ("ar_raw", "ar_pen", "ar_tel"):
             return self.ar
         if self.reward_mode == "ar":

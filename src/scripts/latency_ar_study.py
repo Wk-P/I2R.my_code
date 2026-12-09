@@ -48,8 +48,13 @@ import pulp
 import scipy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from paper_rl.latency import (SCEN_INDEX, SIM, input_seed, latency_coeffs, score,  # noqa: E402,F401
+from paper_rl.latency import (SCEN_INDEX, SIM, input_seed, latency_coeffs,  # noqa: E402,F401
                                simulate_inputs)
+
+
+def score(ar, d_km, scale):
+    """Scenario-scale J (spec 1) is removed: J is normalised per instance (paper_rl.latency.j_value)."""
+    raise RuntimeError("scenario-scale J removed (2026-12-09): use paper_rl.latency.j_value / solve_combined_j")
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCENARIOS = ("eq", "gt", "lt")
@@ -214,6 +219,27 @@ def solve_combined(mdl: Model, ev, scale: dict) -> dict:
     return dict(r, proven=_proven(mdl.statuses), n_milp=len(mdl.statuses))
 
 
+def solve_combined_j(mdl: Model, ev, ep) -> dict:
+    """max J (paper_rl.latency.j_value, normalised by this instance's own endpoints ep = AR_ar, D_ar, AR_lat, D_lat):
+    for every k, J is affine in (F / k, D): max F / (k s_AR) * w - D / s_D * (1 - w), a degenerate term dropped;
+    the best J over the feasible k wins (ties -> higher AR)."""
+    from paper_rl import latency as LATJ
+    ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
+    sa, sd = ar_ar - ar_lat, d_ar - d_lat
+    wa = (LATJ.J_W_AR if sd > LATJ.TOL_D_KM else 1.0) / sa if sa > LATJ.TOL_AR else 0.0
+    wd = ((1.0 - LATJ.J_W_AR) if sa > LATJ.TOL_AR else 1.0) / sd if sd > LATJ.TOL_D_KM else 0.0
+    if wa == 0.0 and wd == 0.0:                     # both endpoints coincide: that placement is the optimum
+        wa, wd = 1.0, 1e-3
+    mdl.statuses = []
+    cands = []
+    for k in mdl.k_range():
+        a = mdl.solve(pulp.LpMaximize, lambda x, k=k: mdl.F(x) * (wa / k) - mdl.D(x) * wd, k)
+        if a is not None:
+            cands.append(ev(a))
+    r = max(cands, key=lambda s: (LATJ.j_value(s["AR"], s["D_km"], ep), s["AR"]))
+    return dict(r, J=LATJ.j_value(r["AR"], r["D_km"], ep), proven=_proven(mdl.statuses), n_milp=len(mdl.statuses))
+
+
 # ── one instance ─────────────────────────────────────────────────────────────────────────────────────────────────
 def run_instance(job: tuple) -> dict:
     scen, which, idx, inst, scale, schemes = job
@@ -231,7 +257,9 @@ def run_instance(job: tuple) -> dict:
     if "Latency-only" in schemes:
         out["schemes"]["Latency-only"] = solve_latency_only(mdl, ev)
     if "Combined" in schemes:
-        out["schemes"]["Combined"] = solve_combined(mdl, ev, scale)
+        raise ValueError("scenario-scale Combined removed: use solve_combined_j (per-instance J, src/scripts/j_endpoints.py --combined)")
+    if "CombinedJ" in schemes:
+        out["schemes"]["CombinedJ"] = solve_combined_j(mdl, ev, scale)
     out["seconds"] = round(time.time() - t0, 2)
     return out
 

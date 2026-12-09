@@ -25,7 +25,7 @@ class TorchPlacementBatch:
         assert env.reward_mode == "ar_pen" and not env.joint and env.objective is not None and not env.raw_lam
         self.dev = th.device(device)
         self.N, self.M = env.N, env.M
-        self.objective, self.scale = env.objective, env.lat_scale
+        self.objective = env.objective
         st = [env._build_static(x, i) for i, x in enumerate(env.instances)]
         f32 = lambda a: th.as_tensor(np.stack(a), dtype=th.float32, device=self.dev)
         self.c = f32([s[2] for s in st])                                   # P x N
@@ -40,8 +40,9 @@ class TorchPlacementBatch:
         self.lat_obs = f32([s[11] for s in st])                            # P x (M*N + M)
         self.n_inst = len(st)
         self.obs_dim = self.N + self.M + self.M * self.M + self.M + 1 + self.lat_obs.shape[1]
-        if self.objective == "joint":
-            self.j_lo, self.j_hi = LAT.j_bounds(self.scale)
+        if self.objective == "joint":                                      # P x 4: AR_ar, D_ar, AR_lat, D_lat
+            self.jend = th.as_tensor(np.stack([s[12] for s in st]), dtype=th.float64, device=self.dev)
+            assert th.isfinite(self.jend).all(), "instances without J endpoints"
 
     # ── state ────────────────────────────────────────────────────────────────
     def reset(self, inst: th.Tensor) -> dict:
@@ -90,9 +91,19 @@ class TorchPlacementBatch:
             return ar
         if self.objective == "lat":
             return 1.0 - d / k(LAT.D_CAP_KM)
-        sc = self.scale
-        j = (ar - sc["ar_lo"]) / k(sc["s_ar"]) - (d - sc["d_lo"]) / k(sc["s_d"])
-        return (j - self.j_lo) / k(self.j_hi - self.j_lo)
+        e = self.jend[s["inst"]]
+        return th.clamp(self.j_value(ar, d, e), min=0.0) + k(LAT.REWARD_EPS)
+
+    @staticmethod
+    def j_value(ar, d, e):
+        """latency.j_value, batched: e = R x 4 endpoints (AR_ar, D_ar, AR_lat, D_lat)."""
+        sa, sd = e[:, 0] - e[:, 2], e[:, 1] - e[:, 3]
+        oka, okd = sa > LAT.TOL_AR, sd > LAT.TOL_D_KM
+        ta = (ar - e[:, 2]) / th.where(oka, sa, th.ones_like(sa))
+        tl = 1.0 - (d - e[:, 3]) / th.where(okd, sd, th.ones_like(sd))
+        both = LAT.J_W_AR * ta + (1.0 - LAT.J_W_AR) * tl
+        at_opt = ((ar >= e[:, 0] - LAT.TOL_AR) & (d <= e[:, 3] + LAT.TOL_D_KM)).to(ar.dtype)
+        return th.where(oka & okd, both, th.where(oka, ta, th.where(okd, tl, at_opt)))
 
     def step(self, s: dict, act: th.Tensor) -> tuple[th.Tensor, th.Tensor]:
         """In place on the rows not done yet. Returns (reward float64, done-now bool) for every row."""

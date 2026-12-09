@@ -6,17 +6,17 @@ instance from here, so the same instance has the same inputs everywhere.
 
 Inputs per instance (synthetic, seeded; see SIM): U client regions and the N ECUs at uniform coordinates in a square
 area; equivalent link length d_un = Euclidean distance (km); requests q_um ~ Poisson(Lambda w_u p_m a_um).
-Latency of one request of service m from region u to ECU n (one way, connection established):
-    ell_unm = d_un / v + S_m / B
-Request-weighted mean over all requests of a placement x (n(m) = ECU of m):
-    L = D / v + T,   D = sum_um q_um d_{u n(m)} / Q   (request-weighted distance, km),   T = sum_m Q_m S_m / (Q B)
-T is the same for every placement of an instance (each service is placed exactly once), so every objective and every
-difference between placements depends on D only. D = sum_m W[m][n(m)] with W[m][n] = sum_u q_um d_un / Q.
+Latency = propagation latency only (no processing / transmission term). One request of service m from region u to
+ECU n: ell_unm = d_un / v. Request-weighted mean over all requests of a placement x (n(m) = ECU of m):
+    L = D / v,   D = sum_um q_um d_{u n(m)} / Q   (request-weighted distance, km)
+so every objective and every ratio of latencies is the same in D and in L. D = sum_m W[m][n(m)] with
+W[m][n] = sum_u q_um d_un / Q.
 
-Objectives (thesis notation; scales from calibration instances, src/scripts/latency_ar_study.calibrate):
+Objectives (thesis notation):
     ar     AR
     lat    -L          (equivalently -D)
-    joint  J = AR_norm - L_norm = (AR - AR_lo) / s_AR - (D - D_lo) / s_D
+    joint  J = 0.5 AR_norm + 0.5 (1 - L_norm), normalised per instance by its own AR-only / Latency-only exact
+           solutions (see j_value below)
 """
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 SCEN_INDEX = {"lt": 0, "eq": 1, "gt": 2}              # order of the existing instance generators (seed offsets)
 OBJECTIVES = ("ar", "lat", "joint")
 SCHEME = {"ar": "AR-only", "lat": "Latency-only", "joint": "Combined"}
-SCALES_FILE = ROOT / "results" / "latency_ar_study" / "scales.json"
 
 # ── simulation parameters (self-chosen; written to config.json and the report) ──────────────────────────────────
 SIM = {
@@ -88,30 +87,68 @@ def instance_latency(inst: dict, scen: str, which: str, idx: int) -> tuple[np.nd
     return W, q.sum(0) / Q
 
 
-def score(ar: float, d_km: float, scale: dict) -> float:
-    """J = AR_norm - L_norm."""
-    return (ar - scale["ar_lo"]) / scale["s_ar"] - (d_km - scale["d_lo"]) / scale["s_d"]
+# ── J: per-instance normalisation (spec frozen 2026-12-09) ──────────────────────────────────────────────────────
+# Each instance i has two exact (ILP) endpoints: its AR-only solution (AR_ar, L_ar) and its Latency-only solution
+# (AR_lat, L_lat) (src/scripts/j_endpoints.py -> results/j_endpoints/<set>_<scen>.jsonl). Latency = propagation only,
+# L = D / v, so every latency ratio below is the same in D (km) and in L (ms).
+#     AR_norm = (AR - AR_lat) / (AR_ar - AR_lat)          L_norm = (L - L_lat) / (L_ar - L_lat)
+#     J       = 0.5 * AR_norm + 0.5 * (1 - L_norm)        both endpoints: J = 0.5;  J <= 1 (AR <= AR_ar, L >= L_lat)
+# Degenerate span (AR_ar - AR_lat <= TOL_AR, or L_ar - L_lat <= TOL_D_KM / v): that term is dropped and the other
+# term takes the whole weight; both degenerate (the two endpoints coincide): J = 1 at that optimum (AR >= AR_ar - TOL_AR
+# and D <= D_lat + TOL_D_KM), else 0. Degenerate instances are counted by the evaluation scripts.
+# Success reward of joint = max(J, 0) + REWARD_EPS (> 0 > every failure reward -(1 - valid / M) <= -1/M).
+J_W_AR = 0.5                                        # weight of AR_norm; 1 - J_W_AR on (1 - L_norm)
+TOL_AR = 1e-6                                       # AR (dimensionless) span below which the AR term is degenerate
+TOL_D_KM = 1e-6                                     # D span (km; = 5e-6 us of latency) below which the latency term is
+REWARD_EPS = 0.01                                   # degenerate; REWARD_EPS: floor of the joint success reward
+ENDPOINT_DIR = ROOT / "results" / "j_endpoints"
+_ENDS: dict = {}
 
 
-def j_bounds(scale: dict) -> tuple[float, float]:
-    """J over every conceivable placement lies in [J_min, J_max]: 0 <= AR <= 1, 0 <= D <= D_CAP_KM."""
-    return score(0.0, D_CAP_KM, scale), score(1.0, 0.0, scale)
+def endpoints(scen: str, which: str) -> np.ndarray:
+    """Endpoints of every instance of a set, by position: float64 array (n, 4) = AR_ar, D_ar, AR_lat, D_lat (km);
+    rows not solved yet are nan (j_value then raises)."""
+    key = (scen, which)
+    if key not in _ENDS:
+        p = ENDPOINT_DIR / f"{which}_{scen}.jsonl"
+        if not p.exists():
+            raise FileNotFoundError(f"{p}: run src/scripts/j_endpoints.py --set {which} --scen {scen}")
+        recs = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        a = np.full((max(r["instance"] for r in recs) + 1, 4), np.nan)
+        for r in recs:
+            a[r["instance"]] = (r["ar_ar"], r["d_ar"], r["ar_lat"], r["d_lat"])
+        _ENDS[key] = a
+    return _ENDS[key]
 
 
-def load_scales(scen: str, path: Path | str | None = None) -> dict:
-    return json.loads(Path(path or SCALES_FILE).read_text(encoding="utf-8"))[scen]
+def j_value(ar: float, d_km: float, ep) -> float:
+    """J of a complete placement (AR, D) of an instance with endpoints ep = (AR_ar, D_ar, AR_lat, D_lat)."""
+    ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
+    if not np.isfinite([ar_ar, d_ar, ar_lat, d_lat]).all():
+        raise ValueError("instance without J endpoints")
+    sa, sd = ar_ar - ar_lat, d_ar - d_lat
+    ta = (ar - ar_lat) / sa if sa > TOL_AR else None
+    tl = 1.0 - (d_km - d_lat) / sd if sd > TOL_D_KM else None
+    if ta is not None and tl is not None:
+        return J_W_AR * ta + (1.0 - J_W_AR) * tl
+    if ta is not None or tl is not None:
+        return ta if ta is not None else tl
+    return 1.0 if ar >= ar_ar - TOL_AR and d_km <= d_lat + TOL_D_KM else 0.0
 
 
-def success_reward(objective: str, ar: float, d_km: float, scale: dict | None) -> float:
-    """Terminal reward of a complete feasible placement, a fixed increasing affine map of the objective into [0, 1]
-    (the same for every instance of a scenario, so it keeps the order of all complete placements):
+def degenerate(ep) -> bool:
+    ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
+    return ar_ar - ar_lat <= TOL_AR or d_ar - d_lat <= TOL_D_KM
+
+
+def success_reward(objective: str, ar: float, d_km: float, ep=None) -> float:
+    """Terminal reward of a complete feasible placement:
         ar     AR                                   (the existing ar_pen success branch)
-        lat    1 - D / D_CAP_KM                     (= 1 - L_prop / (D_CAP_KM / v); -L up to a constant)
-        joint  (J - J_min) / (J_max - J_min)        (J_min, J_max from j_bounds)
+        lat    1 - D / D_CAP_KM                     (= 1 - L / L_CAP; L_CAP = latency over the area diagonal)
+        joint  max(J, 0) + REWARD_EPS               (J per instance, see j_value)
     Every failure (EXIT, violation) keeps ar_pen's -(1 - valid / M) <= -1/M < 0, so every success ranks above it."""
     if objective == "ar":
         return ar
     if objective == "lat":
         return 1.0 - d_km / D_CAP_KM
-    lo, hi = j_bounds(scale)
-    return (score(ar, d_km, scale) - lo) / (hi - lo)
+    return max(j_value(ar, d_km, ep), 0.0) + REWARD_EPS

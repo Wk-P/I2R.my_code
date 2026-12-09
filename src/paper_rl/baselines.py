@@ -136,8 +136,22 @@ def topsis(f: np.ndarray, weights=None) -> int:
     return int(np.argmax(rc))
 
 
-def tsp(c, e, conflicts, W, objectives: str = "ar_d", seed: int = 0, **kw) -> list[int]:
+def _pick(prob, arch, weights) -> list[int]:
+    f, v, _ = prob.evaluate(arch)
+    ok = np.flatnonzero(v == 0)
+    if len(ok) == 0:                                                          # no feasible placement found
+        return arch[int(np.argmin(v))].tolist()
+    nd = [i for i in ok if not any((f[j] <= f[i]).all() and (f[j] < f[i]).any() for j in ok)]
+    return arch[nd[topsis(f[nd], weights)]].tolist()
+
+
+def tsp(c, e, conflicts, W, objectives: str = "ar_d", seed: int = 0, snapshots=None, **kw):
+    """snapshots: generations at which to also return the TOPSIS pick of the archive -> {generation: alloc}
+    (one run gives the whole budget curve; generation g = the archive after g rounds of variation)."""
     p = {**TSP_DEFAULTS, **kw}
+    if snapshots:
+        p["generations"] = max(snapshots)
+    snaps = {}
     prob = _Problem(c, e, conflicts, W, objectives)
     N, M = prob.N, prob.M
     rng = np.random.default_rng(seed)
@@ -154,6 +168,8 @@ def tsp(c, e, conflicts, W, objectives: str = "ar_d", seed: int = 0, **kw) -> li
         else:
             keep = list(np.argsort(F, kind="stable")[: min(p["archive"], len(U))])
         arch, Fa = U[keep], F[keep]
+        if snapshots and g in snapshots:
+            snaps[g] = _pick(prob, arch, p["weights"])
         if g == p["generations"]:
             break
         a, b = rng.integers(0, len(arch), size=(2, p["pop"]))                 # binary tournament on fitness
@@ -166,12 +182,7 @@ def tsp(c, e, conflicts, W, objectives: str = "ar_d", seed: int = 0, **kw) -> li
         mut = rng.random(kids.shape) < pm
         kids[mut] = rng.integers(0, N, size=mut.sum())
         pop = kids
-    f, v, _ = prob.evaluate(arch)
-    ok = np.flatnonzero(v == 0)
-    if len(ok) == 0:                                                          # no feasible placement found
-        return arch[int(np.argmin(v))].tolist()
-    nd = [i for i in ok if not any((f[j] <= f[i]).all() and (f[j] < f[i]).any() for j in ok)]
-    return arch[nd[topsis(f[nd], p["weights"])]].tolist()
+    return snaps if snapshots else _pick(prob, arch, p["weights"])
 
 
 METHODS = {"nearest": nearest_feasible, "ffd_pt": ffd_pt, "bfd_pt": bfd_pt,

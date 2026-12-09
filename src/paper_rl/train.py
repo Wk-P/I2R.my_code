@@ -163,7 +163,7 @@ def scale_reward(env, scale: float):
 def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start: int = 0, lam_max: float = C.LAMBDA_MAX,
                   lam_update: str = "linear", lam_lr: float = C.LAMBDA_LR, lam_cost: str = "behavior",
                   greedy_env=None, n_greedy: int = 100, lam_init: float = C.LAMBDA_INIT, lam_target: float = C.LAMBDA_TARGET,
-                  lam_window: str = "episodes", count=None, lat_scale: dict | None = None):
+                  lam_window: str = "episodes", count=None, lat_ends=None):
     from stable_baselines3.common.callbacks import BaseCallback
     from shared.paths import write_progress
     from paper_rl import latency as LAT
@@ -176,7 +176,7 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
         def __init__(self):
             super().__init__()
             self.rows = []          # (timestep, reward, ar, success, valid, cap>0, conf>0, lambda, exited (v5.0.0),
-                                    #  d_km, J (v7.1: of a complete placement, nan otherwise; J nan without lat_scale))
+                                    #  d_km, J (v7.1: of a complete placement, nan otherwise; J per instance (latency.j_value), nan without lat_ends))
             self.lam = lam_init
             self._adam = None
             if lam_update == "adam":    # v5.0.3.7: OmniSafe PPOLag style, lambda a parameter, loss -lambda (J_C - d), Adam, lambda >= 0
@@ -231,7 +231,7 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
                 success = info["valid_placed"] == self.training_env.get_attr("M", 0)[0]
                 ok = success and not info["exited"] and "d_km" in info
                 d = float(info["d_km"]) if ok else float("nan")
-                j = float(LAT.score(info["ar"], d, lat_scale)) if ok and lat_scale else float("nan")
+                j = float(LAT.j_value(info["ar"], d, lat_ends[info["inst_idx"]])) if ok and lat_ends is not None else float("nan")
                 self.rows.append((self._n(), float(info["episode"]["r"]), info["ar"], int(success),
                                   info["valid_placed"], int(info["capacity_violations"] > 0),
                                   int(info["conflict_violations"] > 0), self.lam, int(info["exited"]), d, j))
@@ -649,8 +649,11 @@ def main():
     if a.objective:                                     # v7: inputs seeded by (scenario, set, index in the pool / test set)
         from paper_rl import latency as LAT
         assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set,             "--objective: --net graph, --reward ar_pen, --train-pool and --test-set"
-        lat_scale = LAT.load_scales(a.scen, a.lat_scales)
-        lat_kw = lambda which: dict(objective=a.objective, lat_scen=a.scen, lat_set=which, lat_scale=lat_scale)
+        assert a.lat_scales is None, "--lat-scales removed: J is normalised per instance (results/j_endpoints)"
+        lat_ends = LAT.endpoints(a.scen, "train")                  # J per instance; also fails early if not solved
+        assert len(lat_ends) >= len(train) and np.isfinite(lat_ends[:len(train)]).all(), \
+            "J endpoints missing for part of the training pool: src/scripts/j_endpoints.py --set train"
+        lat_kw = lambda which: dict(objective=a.objective, lat_scen=a.scen, lat_set=which)
     outdir = results_dir(a.scen, a.algo)
     exp_id = resolve_exp_id(outdir)
     run_dir = outdir / exp_id
@@ -725,7 +728,7 @@ def main():
     cb = main_cb = make_callback(mech, start + a.steps, outdir, exp_id, start, a.lambda_max, a.lambda_update, a.lambda_lr,
                                  a.lambda_cost, greedy_env, a.lambda_eval_episodes,
                                  a.lambda_init, a.lambda_target, a.lambda_window, count,
-                                 lat_scale if a.objective else None)
+                                 lat_ends if a.objective else None)
     extra = []
     if a.grad_diag:                                     # v4.4.8: actor / critic gradient conflict on the encoder
         assert a.net == "graph" and not a.separate_critic, "--grad-diag: shared graph encoder only"
@@ -801,7 +804,7 @@ def main():
             "anneal": a.anneal or None, "net_size": {"d": a.d or 128, "layers": a.layers or 3, "heads": a.heads or 4},
             "n_epochs": C.PPO_N_EPOCHS if a.n_epochs is None else a.n_epochs, "target_kl": a.target_kl} if learner == "ppo" else {}),
         "hp": json.loads(a.hp) if a.hp else None, "val": val_summary(ev),
-        "objective": a.objective, "lat_scales": (a.lat_scales or "results/latency_ar_study/scales.json") if a.objective else None,
+        "objective": a.objective, "j_spec": "per-instance endpoints, J = 0.5 AR_norm + 0.5 (1 - L_norm), joint reward max(J,0)+0.01" if a.objective else None,
         **({"lat_eval": {"d_km_successful": round(float(np.mean([e["d_km"] for e in ok])), 6) if ok else None}}
            if a.objective else {}),
         "train_count": len(train), "test_count": len(test),
