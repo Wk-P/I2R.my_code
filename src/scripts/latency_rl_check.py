@@ -70,7 +70,7 @@ def vs_exact(n: int = 200, which: str = "test") -> None:
     for scen in ("lt", "eq", "gt"):
         test = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())[:n]
         ends = LAT.endpoints(scen, which)
-        comb = [json.loads(x) for x in (LAT.ENDPOINT_DIR / f"combined_{which}_{scen}.jsonl").read_text().splitlines()]
+        comb = [json.loads(x) for x in (LAT.combined_path(which, scen)).read_text().splitlines()]
         comb = [r for r in comb if r["instance"] < n]
         assert len(comb) == n, (scen, len(comb))
         envs = {o: env_for(test, scen, which, o) for o in LAT.OBJECTIVES}

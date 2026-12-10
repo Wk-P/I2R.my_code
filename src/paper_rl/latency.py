@@ -5,7 +5,8 @@ optima) and paper_rl.env.PlacementEnv(objective=...) (Masking + PPO) both build 
 instance from here, so the same instance has the same inputs everywhere.
 
 Inputs per instance (synthetic, seeded; see SIM): U client regions and the N ECUs at uniform coordinates in a square
-area; equivalent link length d_un = Euclidean distance (km); requests q_um ~ Poisson(Lambda w_u p_m a_um).
+area; equivalent link length d_un = Manhattan distance |x_u - x_n| + |y_u - y_n| (km; LAT_DIST=euclid: the Euclidean
+distance of the runs before 2026-12-10); requests q_um ~ Poisson(Lambda w_u p_m a_um).
 Latency = propagation latency only (no processing / transmission term). One request of service m from region u to
 ECU n: ell_unm = d_un / v. Request-weighted mean over all requests of a placement x (n(m) = ECU of m):
     L = D / v,   D = sum_um q_um d_{u n(m)} / Q   (request-weighted distance, km)
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +46,12 @@ SIM = {
     # test = data/testset_v6.0.4, calib = data/valset_v6.1.0, train = RL training pool (results/sup_diag), index = position
     "set_offset": {"test": 0, "calib": 1, "train": 2},
 }
-D_CAP_KM = SIM["area_km"] * math.sqrt(2.0)            # no link is longer than the diagonal: 0 <= d_un, D <= D_CAP_KM
+# Distance d_un between client region u and ECU n (2026-12-10 professors' feedback: Manhattan, |dx| + |dy|).
+# LAT_DIST = manhattan | euclid (the Euclidean model of the runs before 2026-12-10); each has its own endpoint files.
+DIST = os.environ.get("LAT_DIST", "euclid")
+assert DIST in ("manhattan", "euclid"), DIST
+# no link is longer than the area diagonal: 0 <= d_un, D <= D_CAP_KM (Manhattan diagonal 2A, Euclidean sqrt(2) A)
+D_CAP_KM = SIM["area_km"] * (2.0 if DIST == "manhattan" else math.sqrt(2.0))
 
 
 def input_seed(scen: str, which: str, idx: int) -> int:
@@ -52,13 +59,14 @@ def input_seed(scen: str, which: str, idx: int) -> int:
 
 
 def simulate_inputs(N: int, M: int, seed: int) -> dict:
-    """Coordinates (km) of U client regions and N ECUs, uniform in the square; Euclidean distance d[u][n] as the
+    """Coordinates (km) of U client regions and N ECUs, uniform in the square; distance d[u][n] (DIST: Manhattan / Euclidean) as the
     equivalent link length; Poisson request counts q[u][m] with mean Lambda * w_u * p_m * a_um (normalised)."""
     rng = np.random.default_rng(seed)
     U, A = SIM["regions"], SIM["area_km"]
     reg = rng.uniform(0, A, size=(U, 2))
     ecu = rng.uniform(0, A, size=(N, 2))
-    d = np.linalg.norm(reg[:, None, :] - ecu[None, :, :], axis=2)
+    diff = reg[:, None, :] - ecu[None, :, :]
+    d = np.abs(diff).sum(axis=2) if DIST == "manhattan" else np.linalg.norm(diff, axis=2)
     pop = (1.0 + rng.permutation(M)) ** -SIM["zipf_s"]
     w = rng.lognormal(0.0, SIM["region_weight_sigma"], size=U)
     aff = rng.lognormal(0.0, SIM["affinity_sigma"], size=(U, M))
@@ -97,12 +105,31 @@ def instance_latency(inst: dict, scen: str, which: str, idx: int) -> tuple[np.nd
 # term takes the whole weight; both degenerate (the two endpoints coincide): J = 1 at that optimum (AR >= AR_ar - TOL_AR
 # and D <= D_lat + TOL_D_KM), else 0. Degenerate instances are counted by the evaluation scripts.
 # Success reward of joint = max(J, 0) + REWARD_EPS (> 0 > every failure reward -(1 - valid / M) <= -1/M).
-J_W_AR = 0.5                                        # weight of AR_norm; 1 - J_W_AR on (1 - L_norm)
+# Weight w_u of AR_norm, w_lat = 1 - w_u on (1 - L_norm) (= the negative latency, normalised). 2026-12-10: one run per
+# weight set (professors' feedback); env J_W_AR (set by train.py --j-w-ar / set_weight) so that subprocesses inherit it.
+J_W_AR = float(os.environ.get("J_W_AR", "0.5"))
 TOL_AR = 1e-6                                       # AR (dimensionless) span below which the AR term is degenerate
 TOL_D_KM = 1e-6                                     # D span (km; = 5e-6 us of latency) below which the latency term is
 REWARD_EPS = 0.01                                   # degenerate; REWARD_EPS: floor of the joint success reward
-ENDPOINT_DIR = ROOT / "results" / "j_endpoints"
+ENDPOINT_DIR = ROOT / "results" / ("j_endpoints_l1" if DIST == "manhattan" else "j_endpoints")
 _ENDS: dict = {}
+
+
+def set_weight(w: float) -> None:
+    """Weight w_u of AR_norm for this process and every subprocess it starts."""
+    global J_W_AR
+    assert 0.0 < w < 1.0, w
+    J_W_AR = float(w)
+    os.environ["J_W_AR"] = repr(J_W_AR)
+
+
+def combined_path(which: str, scen: str) -> Path:
+    """Combined (max J) exact solutions of a set for the current weight: Euclidean (before 2026-12-10, w_u = 0.5 only)
+    combined_<set>_<scen>.jsonl; Manhattan combined_w<w_u>_<set>_<scen>.jsonl."""
+    if DIST == "euclid":
+        assert J_W_AR == 0.5, "Euclidean Combined solutions exist for w_u = 0.5 only"
+        return ENDPOINT_DIR / f"combined_{which}_{scen}.jsonl"
+    return ENDPOINT_DIR / f"combined_w{J_W_AR:g}_{which}_{scen}.jsonl"
 
 
 def endpoints(scen: str, which: str) -> np.ndarray:

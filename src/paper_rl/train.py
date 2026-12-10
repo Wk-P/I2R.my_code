@@ -336,6 +336,12 @@ def lam_max_arg(x: str) -> float:
     return float("inf") if x.strip().lower() in ("none", "inf") else float(x)
 
 
+def lat_meta() -> dict:
+    """Latency model of a run (2026-12-10): distance metric and the weight w_u of AR_norm in J."""
+    from paper_rl import latency as LAT
+    return {"lat_dist": LAT.DIST, "j_w_ar": LAT.J_W_AR}
+
+
 def lam_max_json(v: float):
     """lambda_max as written to run.json / results.json / ckpt_lambda.json: "none" when there is no cap (JSON has no inf)."""
     return "none" if v == float("inf") else v
@@ -629,6 +635,8 @@ def main():
     ap.add_argument("--j-shape", default="", choices=["", "d", "ard"],
                     help="v7.2, joint only: potential-based shaping of the J reward in the training env (d: latency term, "
                          "ard: + partial AR); returns and the optimal policy unchanged; not with --branch-k (GPU env)")
+    ap.add_argument("--j-w-ar", type=float, default=None,
+                    help="2026-12-10, joint only: weight w_u of AR_norm in J (w_lat = 1 - w_u); default env J_W_AR or 0.5")
     ap.add_argument("--steps", type=int, default=5_000_000)
     ap.add_argument("--lambda-max", type=lam_max_arg, default=C.LAMBDA_MAX,   # v5.0.3: upper bound of the Lagrange multiplier
                     help="Lagrange: clip of lambda, also its scale in the observation (lambda / lambda_max); "
@@ -677,6 +685,8 @@ def main():
     lat_kw = lambda which: {}
     if a.objective:                                     # v7: inputs seeded by (scenario, set, index in the pool / test set)
         from paper_rl import latency as LAT
+        if a.j_w_ar is not None:
+            LAT.set_weight(a.j_w_ar)
         assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set,             "--objective: --net graph, --reward ar_pen, --train-pool and --test-set"
         assert a.lat_scales is None, "--lat-scales removed: J is normalised per instance (results/j_endpoints)"
         lat_ends = LAT.endpoints(a.scen, "train")                  # J per instance; also fails early if not solved
@@ -694,6 +704,7 @@ def main():
         "version": VERSION, "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "seed": a.seed, "algo": a.algo,
         "learner": learner, "mechanism": mech, "net": a.net, "steps": a.steps, "objective": a.objective,
         "params": {**({"lambda_max": lam_max_json(a.lambda_max)} if mech == "lagrange" else {}),
+                   **(lat_meta() if a.objective else {}),
                    **json.loads(os.environ.get("RUN_PARAMS") or "{}")},
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"), "argv": sys.argv[1:]}, indent=2))
     print(f"=== {a.scen.upper()} N={n} M={m} | {algo_label(a.algo)} | reward={a.reward} | "
@@ -828,7 +839,7 @@ def main():
         "created_at": datetime.datetime.now().isoformat(), "exp_id": exp_id, "version": VERSION,
         "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "N": n, "M": m, "algo": a.algo,
         "mechanism": mech, "learner": learner, "reward_mode": a.reward, "reward_norm": a.reward_norm, "obs": a.obs, "gamma": gamma, "full_episode": a.full_episode, "exit_action": a.exit_action, "action_mode": a.action, "seed": a.seed,
-        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "branch_k": a.branch_k, "branch_impl": a.branch_impl if a.branch_k else None, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed, "j_shape": a.j_shape or None,
+        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "branch_k": a.branch_k, "branch_impl": a.branch_impl if a.branch_k else None, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed, "j_shape": a.j_shape or None, **(lat_meta() if a.objective else {}),
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,
             "lr": C.PPO_LR if a.lr is None else a.lr,
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,

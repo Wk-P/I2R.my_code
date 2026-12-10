@@ -121,7 +121,7 @@ def exact_rows(scen: str, n: int, which: str = "test") -> dict:
             continue
         out[(i, "AR-only")] = {"AR": ends[i, 0], "D_km": ends[i, 1], "proven": proven[i], "alloc": None}
         out[(i, "Latency-only")] = {"AR": ends[i, 2], "D_km": ends[i, 3], "proven": proven[i], "alloc": None}
-    pc = LAT.ENDPOINT_DIR / f"combined_{seedset}_{scen}.jsonl"
+    pc = LAT.combined_path(seedset, scen)
     if pc.exists():
         for r in map(json.loads, pc.read_text().splitlines()):
             if r["instance"] < n:

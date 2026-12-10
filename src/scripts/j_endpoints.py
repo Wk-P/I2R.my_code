@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT / "src" / "scripts"))
 
 FILES = {"train": "results/sup_diag/{scen}.json", "test": "data/testset_v6.0.4/{scen}.json",
          "calib": "data/valset_v6.1.0/{scen}.json"}
-OUT = ROOT / "results" / "j_endpoints"
+from paper_rl import latency as _LAT  # noqa: E402
+OUT = _LAT.ENDPOINT_DIR   # results/j_endpoints (LAT_DIST=euclid) or results/j_endpoints_l1 (LAT_DIST=manhattan)
 
 
 def one(job):
@@ -57,11 +58,14 @@ def main():
     ap.add_argument("--n", type=int, default=None)
     ap.add_argument("--workers", type=int, default=28)
     ap.add_argument("--combined", action="store_true", help="solve Combined (max J) from the endpoints")
+    ap.add_argument("--w", type=float, default=None, help="--combined: weight w_u of AR_norm (default J_W_AR, 0.5)")
     a = ap.parse_args()
     insts = json.loads((ROOT / FILES[a.set].format(scen=a.scen)).read_text())
     n = min(a.n or len(insts), len(insts))
     OUT.mkdir(parents=True, exist_ok=True)
-    out = OUT / f"{'combined_' if a.combined else ''}{a.set}_{a.scen}.jsonl"
+    if a.w is not None:
+        _LAT.set_weight(a.w)
+    out = _LAT.combined_path(a.set, a.scen) if a.combined else OUT / f"{a.set}_{a.scen}.jsonl"
     done = {json.loads(x)["instance"] for x in out.read_text().splitlines() if x.strip()} if out.exists() else set()
     if a.combined:
         from paper_rl import latency as LAT
@@ -69,7 +73,7 @@ def main():
         jobs = [(a.scen, a.set, i, insts[i], tuple(ends[i])) for i in range(n) if i not in done]
     else:
         jobs = [(a.scen, a.set, i, insts[i]) for i in range(n) if i not in done]
-    print(f"[{a.set} {a.scen}] {len(done)} done, {len(jobs)} to solve, {a.workers} workers", flush=True)
+    print(f"[{a.set} {a.scen}{f' w_u={_LAT.J_W_AR:g}' if a.combined else ''} {_LAT.DIST}] {len(done)} done, {len(jobs)} to solve, {a.workers} workers", flush=True)
     t0, k = time.time(), 0
     with Pool(a.workers) as pool, open(out, "a") as fh:
         for rec in pool.imap_unordered(one_combined if a.combined else one, jobs, chunksize=4):

@@ -146,7 +146,8 @@ class Manifest:
                   "lambda_max": {split(x)[1].upper(): float(LAMBDA_MAX[split(x)[1]]) for x in algos if split(x)[0] == "lagrange"},
                   "full_episode": True, "exit_action": "maskable",
                   "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps,
-                  "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps"}
+                  "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps",
+                  "lat_dist": os.environ.get("LAT_DIST", "euclid")}   # 2026-12-10: Manhattan for new batches
         if a.checkpoints:
             params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
         # the batch's evaluation stages (docs/data_spec.md §2.1); each stage reports itself in logs/<batch>/eval/
