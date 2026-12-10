@@ -108,7 +108,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
   ```
   `latency_rl_runs.py` 默认就带这两段（`--no-eval` 关闭）：训练时 val 评估跟着跑，最后一个 run 结束后跑 test 评估，**都由驱动自己启动**，不另开脚本。训练已完成、评估没完成的批次：用原参数加 `--skip-done` 重启驱动，不会再训练，只跑评估。
 - **进度**：评估脚本自己写 `logs/<批次名>/eval/<stage>.json`（`batch_manifest.eval_stage`，不写 manifest，避免和驱动抢写）：`status`（`running` / `finished` / `failed`）、`pid`、`script`、`set`、`n`、`runs_total`（批次 run 数）、`runs_trained`、`runs_done`（最终模型已评估的 run）、`ckpts_total` / `ckpts_done`、`started_at` / `finished_at` / `updated_at`、`log`（`logs/<批次名>/eval_<stage>.log`）、`error`。
-- **看板判断**：阶段文件 `running` 且 pid 还在 → 运行中；pid 不在 → 已中断；有计划无文件 → 待评估；既无计划也无文件 → 按各 run 目录里的 `ckpt_eval.json` / `ckpt_eval_test.json`（或 `test_eval.json`）计数（旧批次）。任何一段评估在运行时，批次状态为「运行中」。
+- **看板判断**：阶段文件 `running` 且 pid 还在 → 运行中；pid 不在 → 已中断；有计划无文件 → 待评估；既无计划也无文件 → 按各 run 目录里的 `ckpt_eval.json` / `ckpt_eval_test.json`（或 `test_eval.json`）计数（旧批次）。训练与评估分开显示：批次状态只反映训练，评估有自己的状态（评估在跑不会把批次改成「运行中」）。
 - **只有评估的批次**（§6 的 `purpose: eval`）：训练段显示「—」，评估段显示脚本与状态。
 
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
