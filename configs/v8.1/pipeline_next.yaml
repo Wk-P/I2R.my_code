@@ -1,0 +1,29 @@
+kind: pipeline
+batch: v81_next
+label: v8.1 约束 PPO joint + AR-only 重跑
+title: v8.1 后续：等 v81_joint 跑完 → Masking / Lagrangian / Repair PPO 的 joint（5 组权重）→ AR-only 四种 PPO 重跑（5M）
+desc: >-
+  所有训练排在同一条 GPU 通道上依次进行，不与其他批次抢 GPU。先等无约束 PPO 的流水线 v81_joint 结束，
+  再按场景训练三种约束 PPO 的 joint（每场景 15 个 run），最后用 v8.1 的设置重跑 AR-only 四种 PPO（每场景 4 个 run）。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: wait_v81_joint
+    lane: gpu
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_joint, --poll, 60]}
+    desc: "等无约束 PPO 的流水线 v81_joint 结束（GT 在训练）"
+  - id: "joint_cons_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [wait_v81_joint]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/joint_w_cons_5m.yaml, scen: "{scen}"}
+    desc: "Masking / Lagrangian / Repair PPO 的 joint，5 组权重（{scen}）"
+  - id: "ar_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [wait_v81_joint]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/ar_ppo_5m.yaml, scen: "{scen}"}
+    desc: "AR-only 四种 PPO 重跑（{scen}）"

@@ -1,0 +1,20 @@
+kind: train
+batch: v81_ar_ppo_5m
+label: v8.1 AR-only · PPO 系 5M
+title: v8.1 AR-only：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1
+desc: >-
+  AR 的定义、约束、实例和 AR-only 精确解与 v7 完全相同；按 v8.1 的设置重跑，使三个目标同为 5M 步、同一套超参，
+  可放进同一张表。唯一的输入差别：策略观测里的距离块由欧氏距离换成曼哈顿距离。与 v7 的 25M 结果（latency_full_25m）对照。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/ar_ppo_5m
+  steps: 5000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [ar]
+  algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 4
+  checkpoints: [2500000]
+  skip_done: true
+  variants:
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}
