@@ -1,0 +1,56 @@
+kind: ops
+batch: panel_deploy
+label: 面板部署
+title: 部署 my-code-panel：推送 → 镜像拉取 → 镜像构建前端 → 重启镜像面板 → 前端产物拷回本机 → 重启本机面板 → 校验
+desc: 把 my-code-panel 当前分支的提交部署到 247 镜像（公网面板）和本机面板（镜像的数据源）；前端只在镜像上构建（本机没有 Node），产物拷回本机，两边同一个提交、同一个前端包。
+deploy:
+  panel_dir: ~/projects/my-code-panel          # 本机 checkout
+  branch: ux-restructure
+  host: soar247                                # 镜像的 ssh 目标（~/.ssh/config）
+  remote_dir: my-code-panel                    # 镜像 checkout（相对 home）
+  remote_unit: mcpanel.service                 # 镜像面板（Cloudflare 公网）
+  sync_unit: mcpanel-sync.service              # 镜像同步：部署前已在跑的会继续用旧代码，verify 只报告
+  local_unit: mcpanel-agent.service            # 本机面板（数据源）
+  remote_url: http://192.168.0.247:8081
+  local_url: http://127.0.0.1:8081
+  npm_ci: false                                # true：构建前 npm ci（package-lock.json 变了时）
+steps:
+  - id: check
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [check, --config, configs/ops/panel_deploy.yaml]}
+    desc: 检查本机面板仓库（部署分支；backend/ 不能有未提交改动）和镜像可达
+  - id: push
+    after: [check]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [push, --config, configs/ops/panel_deploy.yaml]}
+    desc: 推送部署分支（只快进，不强推）
+  - id: pull
+    after: [push]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [pull, --config, configs/ops/panel_deploy.yaml]}
+    desc: 镜像拉取（本地改动先 stash，拉完 pop；冲突则失败并保留 stash），确认与本机同一提交
+  - id: build
+    after: [pull]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [build, --config, configs/ops/panel_deploy.yaml]}
+    desc: 在镜像上构建前端（web/，npm run build）
+  - id: restart_remote
+    after: [build]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [restart-remote, --config, configs/ops/panel_deploy.yaml]}
+    desc: 重启镜像面板并等待其响应
+  - id: fetch_static
+    after: [build]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [fetch-static, --config, configs/ops/panel_deploy.yaml]}
+    desc: 把镜像构建好的前端包（backend/static_v2/）拷回本机
+  - id: restart_local
+    after: [fetch_static, restart_remote]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [restart-local, --config, configs/ops/panel_deploy.yaml]}
+    desc: 重启本机面板并等待其响应
+  - id: verify
+    after: [restart_local]
+    run: script
+    with: {script: src/ops/panel_deploy.py, args: [verify, --config, configs/ops/panel_deploy.yaml]}
+    desc: 校验两边面板同一提交、同一前端包；报告部署前就在跑的镜像同步进程（不杀）

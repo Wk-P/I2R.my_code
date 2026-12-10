@@ -9,6 +9,8 @@ A config file (configs/<series>/*.yaml) says what runs, with a descriptive strin
     kind: train      one training batch: src/scripts/latency_rl_runs.py with the config's `driver` arguments
     kind: pipeline   steps with dependencies (`after`) and lanes (steps of one lane run one after another), run by
                      the generic scheduler below; step kinds: endpoints | weights | combined | train | script
+    kind: ops        operations that are no experiment (e.g. configs/ops/panel_deploy.yaml): the same scheduler, no
+                     problem file, only script steps; manifest purpose "ops"
 `exp start` validates the config, writes the batch manifest (config, descriptions, unit) BEFORE anything runs, and
 hands the work to systemd (`systemd-run --user`, unit exp-<batch>): the work survives the session, every child process
 is in the unit's cgroup (stopping or failing never leaves orphans), and `exp stop` / the panel's stop button end it.
@@ -36,7 +38,8 @@ from shared import batch_manifest as BM  # noqa: E402
 
 PY = str(ROOT / ".venv" / "bin" / "python")
 LOGS = ROOT / "logs"
-KINDS = ("train", "pipeline")
+KINDS = ("train", "pipeline", "ops")
+STEPPED = ("pipeline", "ops")         # kinds run by the scheduler
 STEP_KINDS = ("endpoints", "weights", "combined", "train", "script")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 TICK = 5                                  # seconds between scheduler passes / progress.json writes
@@ -90,12 +93,16 @@ def validate(c: dict) -> list[str]:
         for k in ("space", "steps", "objectives", "algos"):
             if k not in d:
                 bad.append(f"driver.{k} missing")
-    if c.get("kind") == "pipeline":
+    if c.get("kind") in ("train", "pipeline") and not c.get("problem"):
+        bad.append("problem missing")
+    if c.get("kind") in STEPPED:
         steps = expand(c.get("steps") or [])
         ids = [s.get("id") for s in steps]
         if len(set(ids)) != len(ids):
             bad.append("step ids not unique")
         for s in steps:
+            if c.get("kind") == "ops" and s.get("run") != "script":
+                bad.append(f"step {s.get('id')}: an ops batch runs only script steps")
             if s.get("run") not in STEP_KINDS:
                 bad.append(f"step {s.get('id')}: run {s.get('run')!r} not in {STEP_KINDS}")
             if not s.get("desc"):
@@ -200,7 +207,7 @@ class Scheduler:
         self.c, self.batch = c, c["batch"]
         self.dir = LOGS / self.batch
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.prob = Problem(c["problem"])
+        self.prob = Problem(c["problem"]) if c.get("problem") else None     # ops batches have none
         self.steps = [Step(s) for s in expand(c["steps"])]
         self.by = {s.id: s for s in self.steps}
         self.stop_req = False
@@ -209,6 +216,8 @@ class Scheduler:
     # progress of a step, from its outputs (works for resumed steps too)
     def measure(self, s: Step) -> None:
         P, w = self.prob, s.w
+        if s.kind == "script":
+            return                                # no measurable output: status only
         if s.kind == "endpoints":
             s.total = P.size(w["set"])
             s.done = min(P.lines(P.exact / f"{w['set']}_{w['scen']}.jsonl"), s.total)
@@ -301,7 +310,8 @@ class Scheduler:
         fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] $ {' '.join(cmd)}\n")
         fh.flush()
         s.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-                                  env=dict(os.environ, PROBLEM_CONFIG=str(ROOT / self.c["problem"])))
+                                  env=dict(os.environ, **({"PROBLEM_CONFIG": str(ROOT / self.c["problem"])}
+                                                          if self.c.get("problem") else {})))
 
     def poll(self, s: Step) -> None:
         rc = s.proc.poll()
@@ -418,7 +428,7 @@ def cmd_start(a) -> int:
     if unit_active(unit):
         print(f"{unit} 正在运行；先 bin/exp stop {c['batch']}")
         return 2
-    plan = expand(c["steps"]) if c["kind"] == "pipeline" else None
+    plan = expand(c["steps"]) if c["kind"] in STEPPED else None
     print(f"批次 {c['batch']}（{c['kind']}）：{c['desc']}")
     for s in plan or []:
         print(f"  [{s.get('lane', s['id'])}] {s['id']}: {s['desc']}" + (f"  (after {', '.join(s['after'])})" if s.get("after") else ""))
@@ -426,11 +436,12 @@ def cmd_start(a) -> int:
         return 0
     cfg = {k: v for k, v in c.items() if not k.startswith("_")}
     common = dict(config=cfg, config_path=c["_path"], desc=c["desc"], label=c["label"], unit=unit, launched_by="exp")
-    if c["kind"] == "pipeline":
-        BM.write(c["batch"], **BM.plan(c["batch"], "data", __file__, {"zh": c["title"], "en": c.get("title_en") or c["title"]},
-                                       outputs=sorted({yaml.safe_load((ROOT / c["problem"]).read_text())[k] + "/" for k in ("exact_dir", "combined_dir")
-                                                if k in yaml.safe_load((ROOT / c["problem"]).read_text())}),
-                                       version=yaml.safe_load((ROOT / c["problem"]).read_text())["version"]),
+    if c["kind"] in STEPPED:
+        prob = yaml.safe_load((ROOT / c["problem"]).read_text()) if c.get("problem") else {}
+        BM.write(c["batch"], **BM.plan(c["batch"], "ops" if c["kind"] == "ops" else "data", __file__,
+                                       {"zh": c["title"], "en": c.get("title_en") or c["title"]},
+                                       outputs=sorted({prob[k] + "/" for k in ("exact_dir", "combined_dir") if k in prob}),
+                                       version=prob.get("version")),
                  status="queued", created_at=BM._now(), finished_at=None, error=None, **common)
     (LOGS / c["batch"]).mkdir(parents=True, exist_ok=True)
     out = LOGS / c["batch"] / "exp.out"
@@ -443,7 +454,7 @@ def cmd_start(a) -> int:
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr)
-        if c["kind"] == "pipeline":
+        if c["kind"] in STEPPED:
             BM.write(c["batch"], status="failed", error=f"systemd-run: {r.stderr.strip()[:300]}", finished_at=BM._now())
         return 1
     print(f"已启动：systemd 单元 {unit}；面板批次 {c['batch']}；停止：bin/exp stop {c['batch']}")
@@ -455,7 +466,8 @@ def cmd_run(a) -> int:
         print("exp run 只能由 bin/exp start 经 systemd 启动")
         return 2
     c = load(a.config)
-    os.environ["PROBLEM_CONFIG"] = str(ROOT / c["problem"])
+    if c.get("problem"):
+        os.environ["PROBLEM_CONFIG"] = str(ROOT / c["problem"])
     if c["kind"] == "train":
         argv = [PY, DRIVER, *driver_args(c, None, None, Problem(c["problem"]).weights())]
         os.execv(PY, argv)

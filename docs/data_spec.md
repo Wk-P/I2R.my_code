@@ -238,7 +238,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 | 字段 | 含义 |
 |---|---|
 | `schema` | 3 |
-| `purpose` | `eval`（评估已有模型）/ `diag`（诊断）/ `data`（生成数据）。`tune` 只有在没有 run 时才属于这一类，有 run 时按 §2 处理 |
+| `purpose` | `eval`（评估已有模型）/ `diag`（诊断）/ `data`（生成数据）/ `ops`（运维操作，如面板部署，`kind: ops`，见 §7）。`tune` 只有在没有 run 时才属于这一类，有 run 时按 §2 处理 |
 | `script` | 脚本路径，例如 `src/scripts/eval_ckpt_v6.py`；看板用它和 `driver_pid` 判断是否仍在运行 |
 | `depends_on` | 输入批次名列表（看板上链接过去），例如 `["v6.0.0", "v6.0.1"]` |
 | `inputs` / `outputs` | 非批次的输入 / 产出文件（可用 `{scen}` 占位） |
@@ -252,7 +252,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 
 ## 7. 统一接口：配置、启动、进度（2026-12-10 起，唯一允许的方式）
 
-所有实验工作（训练、精确解、选权重、评估、归档、流水线）都只能这样启动：
+所有实验工作（训练、精确解、选权重、评估、归档、流水线）以及运维操作（面板部署）都只能这样启动：
 
 ```
 bin/exp start configs/<系列>/<实验>.yaml [--dry-run]   # 校验配置 → 写 manifest → systemd 托管运行
@@ -262,13 +262,18 @@ bin/exp status [<批次>]                                # 单元与各步骤进
 
 - **配置**（`configs/`，不写死在代码里）：`kind: train`（一个训练批次，`driver` 即 latency_rl_runs.py 的参数）或
   `kind: pipeline`（`steps`：`id`、`desc`、`run` = endpoints | weights | combined | train | script、`with`、`after` 依赖、
-  `lane` 同一 lane 顺序执行、`foreach` 展开）。`batch`、`label`、`title`、`desc` 必填；每一步必须有 `desc`。
-  问题定义在 `configs/<系列>/problem.yaml`（paper_rl.latency 读取）。
+  `lane` 同一 lane 顺序执行、`foreach` 展开）或 `kind: ops`（同一调度器，不需要 problem，只允许 `run: script` 步骤，
+  manifest `purpose: "ops"`；例如 `configs/ops/panel_deploy.yaml`）。`batch`、`label`、`title`、`desc` 必填；每一步必须有 `desc`。
+  train / pipeline 的问题定义在 `configs/<系列>/problem.yaml`（paper_rl.latency 读取）。
+- **面板部署**：`bin/exp start configs/ops/panel_deploy.yaml`。步骤 check → push → pull（镜像）→ build（镜像上构建前端）→
+  restart_remote ∥ fetch_static（前端包拷回本机）→ restart_local → verify（两边同一提交、同一前端包），脚本
+  `src/ops/panel_deploy.py`，设置在配置的 `deploy` 段。只部署已提交的代码；backend/ 有未提交改动时 check 失败。
 - **manifest** 增加：`config`（完整配置）、`config_path`、`desc`、`unit`（systemd 单元 `exp-<批次>`）、`launched_by: "exp"`、
   子批次的 `parent`。`exp start` 在任何进程运行前就写好 manifest，面板从第一秒可见。
 - **进度** `logs/<批次>/progress.json`（调度器每 5 秒写）：`status`、`pct`、`heartbeat`、`steps[]`（`id`、`desc`、`status` =
   pending | running | done | skipped | failed | stopped | cancelled、`done`/`total`、`eta_s`、`after`、`child`、`log`、`error`）。
   心跳超过 2 分钟视为失联，面板按「已中断」显示并提示。
 - **失败**：任一步失败 → 其余运行中的步骤被停止、未开始的取消、批次 `failed` 并记 `error`；systemd 单元结束，不留孤儿进程。
-- **约束**：`.claude/hooks/block_direct_launch.py` 拦截在 shell 里直接/后台启动实验脚本；面板检查
+- **约束**：`.claude/hooks/block_direct_launch.py` 拦截在 shell 里直接/后台启动实验脚本，以及手动部署面板
+  （重启 mcpanel 单元、经 ssh 在镜像上 pull / 构建）；面板检查
   （`backend.v2.check`）对 2026-12-10 19:00 之后创建、却不是 `launched_by: "exp"` 的批次报错。

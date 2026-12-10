@@ -26,7 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "logs"
-PURPOSES = ("eval", "diag", "data", "tune")   # nontrain purposes; tune with runs is a training batch (§2)
+PURPOSES = ("eval", "diag", "data", "tune", "ops")   # nontrain purposes; tune with runs is a training batch (§2);
+                                                     # ops: operations run by bin/exp (kind ops, e.g. panel deploy)
 TRAIN_PURPOSES = ("main", "smoke", "sweep", "tune")
 RUN_STATUS = ("queued", "running", "done", "failed", "stopped")   # stopped + params.pruned_at = pruned (tune)
 RUN_KEYS = ("key", "role", "group", "RL_algorithm", "strategy", "seed", "scenario", "dir", "exp_id", "status", "params")
