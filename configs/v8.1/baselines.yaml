@@ -1,0 +1,17 @@
+kind: pipeline
+batch: v81_joint_baselines
+label: v8.1 joint 基线
+title: v8.1 joint 基线：随机 / 最近 / best-fit / 贪心 J 启发式，以及 AR-only / Latency-only 精确解，按同一 J gap 评估
+desc: >-
+  不训练，只评估。和 PPO 用同一批 test 实例、同一个环境（同样的服务顺序）、同一个 Combined 精确解 J*，
+  算每组自动选出的权重下的 J 相对 gap、完成率和达标率，用来判断 RL 相对简单方法是否真的有进步。
+  启发式只在可行 ECU 中选，无可行 ECU 即失败；随机按实例编号设种子。结果写到 results/v8.1/baselines/test_<场景>.json。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: "baselines_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    lane: "baselines_{scen}"
+    run: script
+    with: {script: src/scripts/joint_baselines.py, args: [--scen, "{scen}", --set, test, --n, 5000, --workers, 5]}
+    desc: "test {scen}：5 组权重 × 4 种启发式 + 2 个单目标精确解，各 5000 个实例"
