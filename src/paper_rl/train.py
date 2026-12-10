@@ -160,6 +160,11 @@ def scale_reward(env, scale: float):
 
 
 # ── training callback (logging + Lagrangian dual ascent) ────────────────────
+CURVE_HEADER = ["timestep", "episode_reward", "episode_ar", "episode_success", "episode_valid_placed",
+                "episode_cap_violated", "episode_conflict_violated", "lambda", "episode_exited", "episode_d_km", "episode_j"]
+LIVE_CURVE = "training_curve.live.csv"   # appended at every progress log while training (panel), removed at the end
+
+
 def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start: int = 0, lam_max: float = C.LAMBDA_MAX,
                   lam_update: str = "linear", lam_lr: float = C.LAMBDA_LR, lam_cost: str = "behavior",
                   greedy_env=None, n_greedy: int = 100, lam_init: float = C.LAMBDA_INIT, lam_target: float = C.LAMBDA_TARGET,
@@ -189,6 +194,7 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
             self._since = 0
             self._next = start + C.PROGRESS_LOG_EVERY_STEPS   # v4.4.16: a resumed run starts at `start`
             self._t0 = time.time()
+            self._flushed = 0       # rows already appended to training_curve.live.csv
             self.dual_rows = []     # one per lambda update: (episode, timestep, J_C behaviour, J_C used, lambda after) (v5.0.3.3)
 
         def _on_training_start(self) -> None:
@@ -249,11 +255,31 @@ def make_callback(mech: str, total_steps: int, outdir: Path, exp_id: str, start:
                       flush=True)
                 write_progress(outdir, step=n_now, total_steps=total_steps, pct=round(pct, 1),
                                episodes=len(self.rows), exp_id=exp_id)
+                self._flush_live()
                 while self._next <= n_now:              # a branch wave can pass several log points
                     self._next += C.PROGRESS_LOG_EVERY_STEPS
             if count and n_now >= total_steps:          # budget in environment steps reached (--branch-k)
                 return False
             return True
+
+        def _flush_live(self) -> None:
+            """Append the episodes since the last progress log to <run>/training_curve.live.csv (same columns as
+            training_curve.csv), so the panel can draw the training curves while training; removed at the end, when
+            training_curve.csv is written."""
+            p = outdir / exp_id / LIVE_CURVE
+            new = self.rows[self._flushed:]
+            if not new or not p.parent.is_dir():
+                return
+            try:
+                with open(p, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if self._flushed == 0:
+                        f.truncate(0)
+                        w.writerow(CURVE_HEADER)
+                    w.writerows(new)
+                self._flushed = len(self.rows)
+            except OSError as e:                         # the live curve is a convenience: never stop training for it
+                print(f"  [live-curve] {e}", flush=True)
 
         def _dual(self, cost: float) -> None:
             """J_C = mean violations per episode (v5.0.3; was violations / M); lambda is updated every
@@ -848,9 +874,9 @@ def main():
                     r["conflict_viol_rate"], r["ar_ratio_successful"], r["dead_end_rate"]])
     with open(run_dir / "training_curve.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["timestep", "episode_reward", "episode_ar", "episode_success", "episode_valid_placed",
-                    "episode_cap_violated", "episode_conflict_violated", "lambda", "episode_exited", "episode_d_km", "episode_j"])
+        w.writerow(CURVE_HEADER)
         w.writerows(cb.rows)
+    (run_dir / LIVE_CURVE).unlink(missing_ok=True)
     if mech == "lagrange":                              # v5.0.3.3: one row per lambda update
         with open(run_dir / "lambda_updates.csv", "w", newline="") as f:
             w = csv.writer(f)
