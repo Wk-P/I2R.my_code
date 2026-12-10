@@ -600,6 +600,9 @@ def main():
                     help="v4.4.8: --net graph, shared encoder; log cos(grad L_pi, grad vf_coef*L_V) on the encoder per rollout")
     ap.add_argument("--bc", action="store_true",                # v4.4.2: ILP-demonstration warm start (Mask PPO only)
                     default=os.environ.get("BC_WARMSTART", "0") == "1")
+    ap.add_argument("--j-shape", default="", choices=["", "d", "ard"],
+                    help="v7.2, joint only: potential-based shaping of the J reward in the training env (d: latency term, "
+                         "ard: + partial AR); returns and the optimal policy unchanged; not with --branch-k (GPU env)")
     ap.add_argument("--steps", type=int, default=5_000_000)
     ap.add_argument("--lambda-max", type=lam_max_arg, default=C.LAMBDA_MAX,   # v5.0.3: upper bound of the Lagrange multiplier
                     help="Lagrange: clip of lambda, also its scale in the observation (lambda / lambda_max); "
@@ -675,7 +678,8 @@ def main():
     venv = DummyVecEnv([functools.partial(
         lambda s: scale_reward(Monitor(PlacementEnv(train, mech, a.reward, lam=C.LAMBDA_INIT, rng_seed=s, obs_mode=a.obs, lam_max=a.lambda_max,
                                              full_episode=a.full_episode, exit_action=a.exit_action,
-                                             action_mode=a.action, order=a.order, order_seed=a.order_seed, **lat_kw("train"))), scale),
+                                             action_mode=a.action, order=a.order, order_seed=a.order_seed, **lat_kw("train"),
+                                             **({"j_shape": a.j_shape} if a.j_shape else {}))), scale),
         a.seed * 1000 + k) for k in range(n_envs)])
     gamma = a.gamma if a.gamma is not None else (C.PPO_GAMMA if learner == "ppo" else C.DQN_GAMMA)
     resumed = None
@@ -696,6 +700,7 @@ def main():
                             net_kw={k: v for k, v in (("d", a.d), ("layers", a.layers), ("heads", a.heads)) if v is not None},
                             branch_k=a.branch_k, branch_impl=a.branch_impl)
         assert not a.branch_k or scale == 1.0, "--branch-k steps the unwrapped env: reward_norm none only"
+        assert not (a.branch_k and a.j_shape), "--j-shape is in the numpy env only (paper_rl.torch_env has none)"
     bc_info = None
     if a.bc:                                            # v4.4.2: behaviour cloning on ILP optima, then PPO
         assert learner == "ppo" and mech == "mask" and a.action == "ecu", "--bc: Mask PPO, ECU action only"
@@ -797,7 +802,7 @@ def main():
         "created_at": datetime.datetime.now().isoformat(), "exp_id": exp_id, "version": VERSION,
         "commit": git_commit(), "branch": git_branch(), "scenario": a.scen, "N": n, "M": m, "algo": a.algo,
         "mechanism": mech, "learner": learner, "reward_mode": a.reward, "reward_norm": a.reward_norm, "obs": a.obs, "gamma": gamma, "full_episode": a.full_episode, "exit_action": a.exit_action, "action_mode": a.action, "seed": a.seed,
-        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "branch_k": a.branch_k, "branch_impl": a.branch_impl if a.branch_k else None, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed,
+        "net": a.net, "device": a.device, "bc": bc_info, "glob_std": a.glob_std, "separate_critic": a.separate_critic, "pair_head": a.pair_head, "group_k": a.group_k, "branch_k": a.branch_k, "branch_impl": a.branch_impl if a.branch_k else None, "train_pool": a.train_pool, "test_set": a.test_set, "checkpoints": a.checkpoints, "resumed": resumed, "plan": a.plan, "plan_decay": a.plan_decay, "glob3": a.glob3, "order": a.order, "order_seed": a.order_seed, "j_shape": a.j_shape or None,
         **({"gae_lambda": C.PPO_GAE_LAMBDA if a.gae_lambda is None else a.gae_lambda,
             "lr": C.PPO_LR if a.lr is None else a.lr,
             "ent_coef": C.PPO_ENT_COEF if a.ent_coef is None else a.ent_coef,

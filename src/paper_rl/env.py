@@ -165,8 +165,15 @@ class PlacementEnv(gym.Env):
                  obs_mode: str = "base", full_episode: bool = False, exit_action: bool = False,
                  action_mode: str = "ecu", order: str = "desc", order_seed: int = 0,
                  lam_max: float = C.LAMBDA_MAX, objective: str | None = None, lat_scen: str | None = None,
-                 lat_set: str = "train", lat_scale=None):
+                 lat_set: str = "train", lat_scale=None, j_shape: str = ""):
         super().__init__()
+        # v7.2 (joint only): potential-based shaping (Ng et al. 1999) of the J terminal reward. Phi(s) = the part of J
+        # the partial placement already fixes ("d": -w_D * D of the legal placements, D is additive over services;
+        # "ard": + w_AR * (AR of the legal placements - AR_lat)); every step pays Phi(s') - Phi(s), Phi(terminal) = 0,
+        # so each episode's return is unchanged (gamma 1) and so is the optimal policy; constraints / failure untouched.
+        assert j_shape in ("", "d", "ard"), j_shape
+        assert not j_shape or objective == "joint", "--j-shape: --objective joint only"
+        self.j_shape, self._phi = j_shape, 0.0
         # v7 (utilisation / latency study): objective None = the original AR problem, unchanged. Otherwise "ar" | "lat" |
         # "joint" (paper_rl.latency): every instance gets its multi-client inputs (seeded by lat_scen, lat_set and its
         # index in `instances`, or inst["latency_inputs"]); the raw observation ends with the latency block
@@ -294,6 +301,7 @@ class PlacementEnv(gym.Env):
         self.repairs = 0
         self.dead_end = False
         self.exited = False
+        self._phi = self._phi_now() if self.j_shape else 0.0
         return self._obs(), {}
 
     # ── constraints ─────────────────────────────────────────────────────────
@@ -490,7 +498,24 @@ class PlacementEnv(gym.Env):
         self.paid += r
         return r
 
+    def _phi_now(self) -> float:
+        ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in self.jend)
+        sa, sd = ar_ar - ar_lat, d_ar - d_lat
+        wa = (LAT.J_W_AR if sd > LAT.TOL_D_KM else 1.0) / sa if sa > LAT.TOL_AR else 0.0   # the weights of j_value
+        wd = ((1.0 - LAT.J_W_AR) if sa > LAT.TOL_AR else 1.0) / sd if sd > LAT.TOL_D_KM else 0.0
+        phi = -wd * self.d_legal
+        if self.j_shape == "ard" and self.legal_ecus:
+            phi += wa * (self.legal_ru / len(self.legal_ecus) - ar_lat)
+        return phi
+
     def step(self, action: int):
+        obs, r, done, trunc, info = self._step_core(action)
+        if self.j_shape:                                    # potential-based shaping, Phi(terminal) = 0
+            phi = 0.0 if done else self._phi_now()
+            r, self._phi = r + phi - self._phi, phi
+        return obs, float(r), done, trunc, info
+
+    def _step_core(self, action: int):
         m, a = self.t, int(action)
         ar0 = self.ar
         directional = self.reward_mode == "directional"

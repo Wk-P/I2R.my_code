@@ -338,11 +338,17 @@ def main() -> None:
     if not a.no_eval:
         print(f"[{time.time() - t0:7.0f} s] eval stage: test, {a.test_n} instances per checkpoint "
               f"(logs/{a.batch}/eval_test.log)", flush=True)
+        # the val watcher sleeps between scans: stop it and evaluate the last models on val now, next to test
+        val_watch.terminate()
+        val_watch.wait()
+        val_last = subprocess.Popen([*ckpt_eval, "--split", "val", "--n", str(a.val_n), "--workers", str(a.eval_workers)],
+                                    cwd=ROOT, env=env, stdout=open(ROOT / "logs" / a.batch / "eval_val.log", "a"),
+                                    stderr=subprocess.STDOUT)
         with open(ROOT / "logs" / a.batch / "eval_test.log", "a") as fh:
             eval_rc = subprocess.run([*ckpt_eval, "--split", "test", "--n", str(a.test_n),
                                       "--workers", str(4 * a.eval_workers)], cwd=ROOT, env=env,
                                      stdout=fh, stderr=subprocess.STDOUT).returncode
-        val_rc = val_watch.wait()
+        val_rc = val_last.wait()
         eval_rc = eval_rc or val_rc
         print(f"[{time.time() - t0:7.0f} s] eval stage done: test exit {eval_rc}, val exit {val_rc}", flush=True)
     sys.exit(1 if failed or eval_rc else 0)
