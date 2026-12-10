@@ -62,6 +62,29 @@ def write(batch: str, /, **fields) -> Path:
     return p
 
 
+EVAL_STATUS = ("running", "finished", "failed")
+
+
+def eval_stage(batch: str, stage: str, **fields) -> Path:
+    """logs/<batch>/eval/<stage>.json: one evaluation stage of a batch (docs/data_spec.md §2.1), written by the
+    evaluation script itself (latency_ckpt_eval.py) -- never by the training driver, so the two never race on
+    manifest.json. Fields are merged into what is there; written atomically."""
+    if fields.get("status") is not None and fields["status"] not in EVAL_STATUS:
+        raise ValueError(f"eval stage {stage}: status {fields['status']!r} not in {EVAL_STATUS}")
+    d = LOGS / batch / "eval"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{stage}.json"
+    try:
+        cur = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        cur = {}
+    cur.update(fields, stage=stage, updated_at=_now())
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cur, indent=1, ensure_ascii=False))
+    tmp.replace(p)
+    return p
+
+
 def plan(batch: str, purpose: str, script: str, title: dict, depends_on=(), report_dir: str | None = None,
          outputs=(), logs=None, inputs=(), version: str | None = None, links=()) -> dict:
     """The fixed fields of a non-training manifest (docs/data_spec.md §6)."""
@@ -116,6 +139,9 @@ def validate(man: dict) -> list[str]:
         if r.get("exp_id") in seen:
             bad.append(f"run {r.get('key')}: exp_id {r.get('exp_id')} twice")
         seen.add(r.get("exp_id"))
+    for s in man.get("evaluation") or []:
+        if not isinstance(s, dict) or not s.get("stage") or not s.get("set"):
+            bad.append(f"evaluation entry {s!r}: needs stage and set")
     planned = (man.get("params") or {}).get("trials")
     if planned is not None and not isinstance(planned, int):
         bad.append("params.trials is not an int")

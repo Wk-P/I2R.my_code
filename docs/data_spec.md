@@ -95,6 +95,22 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 8. 报告目录（正式批次 `paper_contents/v<版本>/`）除 `report.md` / `report.en.md` 外，还有给看板画图的 `report_data.json`（学习曲线、计时）和 `lam_sweep_<算法>.json`（λ_max 扫描）。
 9. `description`（中英文）：批次的详细说明——目的、设置、变体、对照、结论，可在训练后补写或更新；结果页点进批次时显示在矩阵上方。`TrainingBatch` 写 manifest 时保留磁盘上已有的 `description`。
 
+### 2.1 评估阶段（批次 = 训练 + 评估）
+
+一个批次由**训练**和**评估**两段组成，看板的批次列表与批次页都固定显示这两段；某段没有时显示「—」，但不隐藏。
+
+- **计划**：训练驱动在 manifest 顶层写 `evaluation`（`TrainingBatch.start(..., evaluation=[...])`），每项至少有 `stage` 与 `set`：
+  ```json
+  "evaluation": [
+    {"stage": "val",  "set": "val",  "n": 200,  "when": "while training", "script": "src/scripts/latency_ckpt_eval.py"},
+    {"stage": "test", "set": "test", "n": 5000, "when": "after training", "script": "src/scripts/latency_ckpt_eval.py"}
+  ]
+  ```
+  `latency_rl_runs.py` 默认就带这两段（`--no-eval` 关闭）：训练时 val 评估跟着跑，最后一个 run 结束后跑 test 评估，**都由驱动自己启动**，不另开脚本。训练已完成、评估没完成的批次：用原参数加 `--skip-done` 重启驱动，不会再训练，只跑评估。
+- **进度**：评估脚本自己写 `logs/<批次名>/eval/<stage>.json`（`batch_manifest.eval_stage`，不写 manifest，避免和驱动抢写）：`status`（`running` / `finished` / `failed`）、`pid`、`script`、`set`、`n`、`runs_total`（批次 run 数）、`runs_trained`、`runs_done`（最终模型已评估的 run）、`ckpts_total` / `ckpts_done`、`started_at` / `finished_at` / `updated_at`、`log`（`logs/<批次名>/eval_<stage>.log`）、`error`。
+- **看板判断**：阶段文件 `running` 且 pid 还在 → 运行中；pid 不在 → 已中断；有计划无文件 → 待评估；既无计划也无文件 → 按各 run 目录里的 `ckpt_eval.json` / `ckpt_eval_test.json`（或 `test_eval.json`）计数（旧批次）。任何一段评估在运行时，批次状态为「运行中」。
+- **只有评估的批次**（§6 的 `purpose: eval`）：训练段显示「—」，评估段显示脚本与状态。
+
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
 
 ```json

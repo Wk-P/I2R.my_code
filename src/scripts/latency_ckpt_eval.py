@@ -124,9 +124,13 @@ def eval_one(job: dict) -> dict:
     return {"rdir": job["rdir"], "rec": rec}
 
 
+STATS: dict = {}       # progress of the last jobs_for call, for logs/<batch>/eval/<split>.json
+
+
 def jobs_for(batch: str, n: int) -> list[dict]:
     man = json.loads((ROOT / "logs" / batch / "manifest.json").read_text())
     space, out = man["results_space"], []
+    STATS.update(runs_total=len(man["runs"]), runs_trained=0, runs_done=0, ckpts_total=0, ckpts_done=0)
     for r in man["runs"]:
         if r.get("status") != "done":
             continue
@@ -138,9 +142,14 @@ def jobs_for(batch: str, n: int) -> list[dict]:
                                                      if (rdir / OUT).exists() else []) if x.get("j_spec") == LAT_J_SPEC}
         lam_ck = json.loads((rdir / "ckpt_lambda.json").read_text()) if (rdir / "ckpt_lambda.json").exists() else {}
         tr = res.get("training") or {}
-        for step, f in model_files(rdir, r["exp_id"], tr.get("total_steps") or man["params"]["steps"]):
+        STATS["runs_trained"] += 1
+        files = model_files(rdir, r["exp_id"], tr.get("total_steps") or man["params"]["steps"])
+        STATS["ckpts_total"] += len(files)
+        STATS["runs_done"] += any(f.name.startswith("model_") and done.get(s) == file_sig(f) for s, f in files)   # final model evaluated
+        for step, f in files:
             sig = file_sig(f)
             if done.get(step) == sig:
+                STATS["ckpts_done"] += 1
                 continue
             final = f.name.startswith("model_")
             out.append({"rdir": str(rdir), "scenario": r["scenario"], "objective": res["objective"], "algo": res["algo"],
@@ -162,6 +171,15 @@ def store(rdir: str, rec: dict, meta: dict) -> None:
     tmp.replace(p)
 
 
+def report(batch: str, n: int, **fields) -> None:
+    """This evaluation's stage file logs/<batch>/eval/<split>.json (docs/data_spec.md §2.1): what the panel shows as
+    the batch's evaluation stage."""
+    from shared.batch_manifest import eval_stage
+    log = ROOT / "logs" / batch / f"eval_{SPLIT}.log"
+    eval_stage(batch, SPLIT, set=SPLIT, n=n, script="src/scripts/latency_ckpt_eval.py", pid=os.getpid(),
+               log=log.name if log.exists() else None, **STATS, **fields)
+
+
 def run_once(batch: str, workers: int, n: int) -> int:
     jobs = jobs_for(batch, n)
     print(f"[{time.strftime('%H:%M:%S')}] {batch}: {len(jobs)} checkpoint(s) to evaluate", flush=True)
@@ -175,6 +193,10 @@ def run_once(batch: str, workers: int, n: int) -> int:
                 print(f"  FAIL {j['model']}: {ex!r}", flush=True)
                 continue
             store(o["rdir"], o["rec"], {"objective": j["objective"], "algo": j["algo"], "scenario": j["scenario"]})
+            STATS["ckpts_done"] = STATS.get("ckpts_done", 0) + 1
+            if j["final"]:
+                STATS["runs_done"] = STATS.get("runs_done", 0) + 1
+            report(batch, n)
             r = o["rec"]
             f = lambda x: "  -  " if x is None else f"{x:.3f}"
             print(f"  [{k}/{len(jobs)}] {j['scenario']} {j['algo']:14s} {j['objective']:5s} {r['step']:>9,} | "
@@ -194,15 +216,27 @@ def main() -> None:
     global SPLIT, OUT
     SPLIT, OUT = a.split, ("ckpt_eval.json" if a.split == "val" else f"ckpt_eval_{a.split}.json")
     os.environ["CKPT_SPLIT"] = SPLIT                          # spawned workers re-import the module
-    while True:
-        run_once(a.batch, a.workers, a.n)
-        if not a.watch:
-            break
-        man = json.loads((ROOT / "logs" / a.batch / "manifest.json").read_text())
-        if not any(r.get("status") in ("queued", "running") for r in man["runs"]) and not jobs_for(a.batch, a.n):
-            print("batch finished, every checkpoint evaluated", flush=True)
-            break
-        time.sleep(a.watch)
+    sys.path.insert(0, str(ROOT / "src"))
+    jobs_for(a.batch, a.n)
+    report(a.batch, a.n, status="running", started_at=time.strftime("%Y-%m-%d %H:%M:%S"), finished_at=None, error=None,
+           watch=a.watch or None)
+    try:
+        while True:
+            run_once(a.batch, a.workers, a.n)
+            if not a.watch:
+                break
+            man = json.loads((ROOT / "logs" / a.batch / "manifest.json").read_text())
+            if not any(r.get("status") in ("queued", "running") for r in man["runs"]) and not jobs_for(a.batch, a.n):
+                print("batch finished, every checkpoint evaluated", flush=True)
+                break
+            report(a.batch, a.n)
+            time.sleep(a.watch)
+    except BaseException as e:
+        report(a.batch, a.n, status="failed", error=f"{e.__class__.__name__}: {e}"[:500],
+               finished_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        raise
+    jobs_for(a.batch, a.n)                                    # final counts
+    report(a.batch, a.n, status="finished", finished_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
 
 if __name__ == "__main__":

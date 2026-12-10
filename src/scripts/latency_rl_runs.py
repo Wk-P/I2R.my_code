@@ -27,6 +27,13 @@ steps; --checkpoints are total step counts (the step count goes on from the load
     .venv/bin/python src/scripts/latency_rl_runs.py --resume-from latency_rl_probe10m --steps 90000000 --seeds 1,2,3 \
         --space latency_rl_100m --parallel 9 --checkpoints 20000000,40000000,70000000
 
+Evaluation (unless --no-eval): the batch = training + evaluation. While training, latency_ckpt_eval.py watches the
+batch and evaluates every finished run's checkpoints on the validation set (ckpt_eval.json, --val-n instances); after
+the last run it evaluates them on the test set (ckpt_eval_test.json, --test-n instances, default all 5000). Both are
+planned in the manifest ("evaluation") and report their progress in logs/<batch>/eval/<stage>.json, logs in
+logs/<batch>/eval_<stage>.log (docs/data_spec.md §2.1). A batch whose training is done but whose evaluation is not:
+relaunch with the same arguments and --skip-done -- nothing trains, the evaluation stages run.
+
 Panel: each run gets EXP_ID / RUN_* in its environment and logs/<batch>/manifest.json (batch = --batch, default the
 space) lists every run with its status. A later call with the same batch adds its runs to the manifest; a run with
 the same seed, scenario and objective replaces the earlier entry.
@@ -142,6 +149,10 @@ class Manifest:
                   "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps"}
         if a.checkpoints:
             params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
+        # the batch's evaluation stages (docs/data_spec.md §2.1); each stage reports itself in logs/<batch>/eval/
+        evaluation = [] if a.no_eval else [
+            {"stage": "val", "set": "val", "n": a.val_n, "when": "while training", "script": "src/scripts/latency_ckpt_eval.py"},
+            {"stage": "test", "set": "test", "n": a.test_n, "when": "after training", "script": "src/scripts/latency_ckpt_eval.py"}]
         title = old.get("title") or {"zh": a.space, "en": a.space}
         if a.title:
             title = {"zh": a.title, "en": a.title_en or a.title}
@@ -149,7 +160,8 @@ class Manifest:
                       results_space=a.space, title=title, label=a.label or old.get("label") or a.space,
                       RL_algorithm=list(dict.fromkeys(split(x)[1].upper() for x in algos)),
                       strategies=list(dict.fromkeys(NAME[split(x)[0]] for x in algos)), seeds=seeds, scenarios=scens,
-                      groups={f"{x}_{o}": {"algo": x, "objective": o} for x in algos for o in objs}, params=params)
+                      groups={f"{x}_{o}": {"algo": x, "objective": o} for x in algos for o in objs}, params=params,
+                      evaluation=evaluation)
         self.m = self.tb.m
 
     def set_run(self, algo: str, seed: int, scen: str, obj: str, exp_id: str, status: str, log: Path,
@@ -210,6 +222,11 @@ def main() -> None:
     ap.add_argument("--label", default=None, help="short panel label; kept from the manifest when omitted")
     ap.add_argument("--title", default=None, help="panel title (zh); kept from the manifest when omitted")
     ap.add_argument("--title-en", default=None)
+    ap.add_argument("--no-eval", action="store_true",
+                    help="skip the evaluation stage (default: latency_ckpt_eval.py on val while training, on test after)")
+    ap.add_argument("--val-n", type=int, default=200, help="validation instances per checkpoint (eval stage)")
+    ap.add_argument("--test-n", type=int, default=5000, help="test instances per checkpoint (eval stage, after training)")
+    ap.add_argument("--eval-workers", type=int, default=4, help="val watcher workers while training; test uses 4x")
     a = ap.parse_args()
     a.batch = a.batch or a.space
     space = ROOT / "results" / a.space
@@ -271,6 +288,13 @@ def main() -> None:
         running.append((Adopted(pid), open(os.devnull), algo, seed, scen, obj, None, log, exp_id))
         print(f"adopted pid {pid}: {algo} {scen} {obj} seed {seed} exp_id {exp_id}", flush=True)
     t0 = time.time()
+    ckpt_eval = [PY, str(ROOT / "src" / "scripts" / "latency_ckpt_eval.py"), "--batch", a.batch]
+    val_watch = None
+    if not a.no_eval:   # panel reads ckpt_eval.json (val) / ckpt_eval_test.json (test) next to every run
+        val_watch = subprocess.Popen([*ckpt_eval, "--split", "val", "--n", str(a.val_n), "--workers", str(a.eval_workers),
+                                      "--watch", "600"], cwd=ROOT, env=env,
+                                     stdout=open(ROOT / "logs" / a.batch / "eval_val.log", "a"), stderr=subprocess.STDOUT)
+        print(f"eval stage: val watcher pid {val_watch.pid} (logs/{a.batch}/eval_val.log)", flush=True)
     while jobs or running:
         while jobs and len(running) < a.parallel:
             algo, seed, scen, obj, v = job = jobs.pop(0)
@@ -310,7 +334,18 @@ def main() -> None:
         if path.exists():
             print(f"{path.name}:", json.dumps(json.loads(path.read_text(encoding="utf-8"))))
     print(f"done in {time.time() - t0:.0f} s, {len(failed)} failed", flush=True)
-    sys.exit(1 if failed else 0)
+    eval_rc = 0
+    if not a.no_eval:
+        print(f"[{time.time() - t0:7.0f} s] eval stage: test, {a.test_n} instances per checkpoint "
+              f"(logs/{a.batch}/eval_test.log)", flush=True)
+        with open(ROOT / "logs" / a.batch / "eval_test.log", "a") as fh:
+            eval_rc = subprocess.run([*ckpt_eval, "--split", "test", "--n", str(a.test_n),
+                                      "--workers", str(4 * a.eval_workers)], cwd=ROOT, env=env,
+                                     stdout=fh, stderr=subprocess.STDOUT).returncode
+        val_rc = val_watch.wait()
+        eval_rc = eval_rc or val_rc
+        print(f"[{time.time() - t0:7.0f} s] eval stage done: test exit {eval_rc}, val exit {val_rc}", flush=True)
+    sys.exit(1 if failed or eval_rc else 0)
 
 
 if __name__ == "__main__":
