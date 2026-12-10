@@ -689,9 +689,11 @@ def main():
             LAT.set_weight(a.j_w_ar)
         assert a.net == "graph" and a.reward == "ar_pen" and a.train_pool and a.test_set,             "--objective: --net graph, --reward ar_pen, --train-pool and --test-set"
         assert a.lat_scales is None, "--lat-scales removed: J is normalised per instance (results/j_endpoints)"
-        lat_ends = LAT.endpoints(a.scen, "train")                  # J per instance; also fails early if not solved
-        assert len(lat_ends) >= len(train) and np.isfinite(lat_ends[:len(train)]).all(), \
-            "J endpoints missing for part of the training pool: src/scripts/j_endpoints.py --set train"
+        lat_ends = None                                            # J endpoints: only the joint reward needs them
+        if a.objective == "joint":                                 # (ar / lat-only may start before the training pool is solved)
+            lat_ends = LAT.endpoints(a.scen, "train")              # J per instance; also fails early if not solved
+            assert len(lat_ends) >= len(train) and np.isfinite(lat_ends[:len(train)]).all(), \
+                "J endpoints missing for part of the training pool: src/scripts/j_endpoints.py --set train"
         lat_kw = lambda which: dict(objective=a.objective, lat_scen=a.scen, lat_set=which)
     outdir = results_dir(a.scen, a.algo)
     exp_id = resolve_exp_id(outdir)

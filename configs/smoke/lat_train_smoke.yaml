@@ -1,0 +1,17 @@
+kind: train
+batch: smoke_lat_train
+label: latency-only 训练冒烟测试
+title: latency-only 训练冒烟测试：训练池端点未求解时也能启动（lt，PPO，4096 步）
+desc: 验证 latency-only / AR-only 训练不依赖训练池的 J 归一化端点（只有 joint 需要），并走完训练 + val/test 评估。
+problem: configs/v8/problem.yaml
+driver:
+  space: smoke/lat_train
+  steps: 4096
+  seeds: [1]
+  scen: [lt]
+  objectives: [lat]
+  algos: [ppo]
+  parallel: 1
+  skip_done: false
+  variants:
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}
