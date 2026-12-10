@@ -1,0 +1,22 @@
+kind: train
+batch: v81_joint_w_cons_5m
+label: v8.1 joint 权重 · Masking / Lagrangian / Repair PPO 5M
+title: v8.1 joint 多组权重（J = w·AR + (1 − w)·(1 − D/40 km)）：Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1
+desc: >-
+  与 v81_joint_w_ppo_5m（无约束 PPO）完全相同的设置，只换约束处理方式：action masking、Lagrangian、Repair。
+  同样 5 组自动选出的权重、3 个场景、5M 步，最后与无约束 PPO、启发式基线（v81_joint_baselines）和单目标精确解一起对比。
+  超参沿用 v8（未针对 v8/v8.1 调参）。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/joint_w_cons_5m
+  steps: 5000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [joint]
+  algos: [mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 6
+  checkpoints: [2500000]
+  skip_done: true
+  variants_per_weight:       # 每个自动选出的权重 w 一个变体：名字 w<w>，参数 j_w_ar = w
+    name: "w{w}"
+    args: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}
