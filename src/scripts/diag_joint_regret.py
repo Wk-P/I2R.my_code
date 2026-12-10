@@ -66,7 +66,7 @@ def value_job(args):
     sc = LAT.load_scales(scen)
     c, e, conf = inst["ECUs"], inst["SVCs"], [list(s) for s in inst["conflict_sets"]]
     sim = S.simulate_inputs(len(c), len(e), S.input_seed(scen, "test", k))
-    W, _ = S.latency_coeffs(sim["d"], sim["q"])
+    W, _ = S.latency_coeffs(sim["d"], len(e))
     ev = lambda a: S.evaluate(a, c, e, conf, W)
     mdl = S.Model(c, e, conf, W)
     extra = [lambda x, m=m, n=n: x[m][n] == 1 for m, n in prefix]

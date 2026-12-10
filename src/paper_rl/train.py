@@ -337,9 +337,9 @@ def lam_max_arg(x: str) -> float:
 
 
 def lat_meta() -> dict:
-    """Latency model of a run (2026-12-10): distance metric and the weight w_u of AR_norm in J."""
+    """Problem version of a run (v8: Manhattan, distance-only latency) and the weight w_u of AR_norm in J."""
     from paper_rl import latency as LAT
-    return {"lat_dist": LAT.DIST, "j_w_ar": LAT.J_W_AR}
+    return {"problem": LAT.PROBLEM_VERSION, "j_w_ar": LAT.J_W_AR}
 
 
 def lam_max_json(v: float):

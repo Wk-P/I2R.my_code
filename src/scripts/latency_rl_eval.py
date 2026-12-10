@@ -210,6 +210,7 @@ def diagnostic(runs: dict, device: str, out: Path, scen: str = "eq", idx: int = 
     import latency_ar_study as S
     inst = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())[idx]
     c, e, conf = inst["ECUs"], inst["SVCs"], [list(s) for s in inst["conflict_sets"]]
+    raise NotImplementedError("v8: latency no longer depends on request distributions; diagnostic retired")
     sim = LAT.simulate_inputs(len(c), len(e), LAT.input_seed(scen, "test", idx))
     d, q0 = sim["d"], sim["q"]
     exy = np.array(sim["ecu_xy"])

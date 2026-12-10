@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Joint objective per weight set with Manhattan distance (professors' feedback 2026-12-10), end to end, as one
-non-training batch (docs/data_spec.md §6, purpose "data") that launches the training batch when its inputs are ready.
+"""v8 series (problem v8.0.0: Manhattan distance, latency = distance only, independent of requests; professors'
+feedback 2026-12-10), end to end, as one non-training batch (docs/data_spec.md §6, purpose "data") that launches the
+training batches when their inputs are ready.
 
-    setsid nohup .venv/bin/python src/scripts/joint_weights_pipeline.py > logs/j_endpoints_l1/pipeline.out 2>&1 &
+    setsid nohup .venv/bin/python src/scripts/joint_weights_pipeline.py > logs/v8_exact/pipeline.out 2>&1 &
 
-1. Exact endpoints (AR-only / Latency-only ILP) with LAT_DIST=manhattan -> results/j_endpoints_l1: test, calib and the
+1. Exact endpoints (AR-only / Latency-only ILP) -> results/v8/exact: test, calib and the
    training pool of every scenario (j_endpoints.py; resumable, solved instances are skipped).
 2. As soon as the calibration endpoints are complete: j_weights_auto.py picks the weight sets w_u from the exact front.
 3. Test-set Combined (max J) exact solutions of every chosen weight, per scenario once its test endpoints are complete.
 4. Latency-only (no training-pool endpoints needed: reward 1 - D / D_cap), per scenario once calib and its test
-   endpoints are complete: the driver batch lat_l1_ppo_5m (PPO, Masking, Lagrangian, Repair PPO, big_batch, 5M, seed 1).
-5. Per scenario, once its training-pool endpoints are complete: the driver batch joint_w_ppo_5m (PPO, big_batch
+   endpoints are complete: the driver batch v8_lat_ppo_5m (PPO, Masking, Lagrangian, Repair PPO, big_batch, 5M, seed 1).
+5. Per scenario, once its training-pool endpoints are complete: the driver batch v8_joint_w_ppo_5m (PPO, big_batch
    2048 / 1024, lr 3e-4, 5M env steps, one run per weight, seed 1); the driver evaluates val while training and test
    5000 after it.
-Every step's output is a log under logs/j_endpoints_l1/ (shown by the panel).
+Every step's output is a log under logs/v8_exact/ (shown by the panel).
 """
 from __future__ import annotations
 
@@ -27,11 +28,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-os.environ["LAT_DIST"] = "manhattan"                      # before paper_rl.latency is imported, here and in children
 from paper_rl import latency as LAT  # noqa: E402
 from shared.batch_manifest import nontrain_batch  # noqa: E402
 
-BATCH, TRAIN_BATCH, LAT_BATCH = "j_endpoints_l1", "joint_w_ppo_5m", "lat_l1_ppo_5m"
+BATCH, TRAIN_BATCH, LAT_BATCH = "v8_exact", "v8_joint_w_ppo_5m", "v8_lat_ppo_5m"
+SPACE = {TRAIN_BATCH: "v8/joint_w_ppo_5m", LAT_BATCH: "v8/lat_ppo_5m"}      # results/<space>/
 LOG = ROOT / "logs" / BATCH
 E = LAT.ENDPOINT_DIR
 SCENS = ("lt", "eq", "gt")
@@ -95,12 +96,13 @@ def thread(fn, *a) -> threading.Thread:
 
 def main() -> None:
     LOG.mkdir(parents=True, exist_ok=True)
-    title = {"zh": "曼哈顿距离精确解 + joint 多组权重流水线：端点（calib / test / 训练池）→ latency-only 批次 lat_l1_ppo_5m；"
-                   "自动选权重 → 各权重 Combined → PPO 训练批次 joint_w_ppo_5m",
-             "en": "Manhattan exact solutions + joint weight-set pipeline: endpoints -> automatic weights -> Combined per "
-                   "weight -> PPO training batch joint_w_ppo_5m"}
-    with nontrain_batch(BATCH, "data", __file__, title, outputs=["results/j_endpoints_l1/"], links=[]):
-        log("pipeline start (LAT_DIST=manhattan)")
+    title = {"zh": "v8 精确解 + 流水线（曼哈顿距离，时延只看距离）：端点（calib / test / 训练池）→ latency-only 批次 "
+                   "v8_lat_ppo_5m；自动选权重 → 各权重 Combined → joint PPO 批次 v8_joint_w_ppo_5m",
+             "en": "v8 exact solutions + pipeline (Manhattan, distance-only latency): endpoints -> latency-only batch "
+                   "v8_lat_ppo_5m; automatic weights -> Combined per weight -> joint PPO batch v8_joint_w_ppo_5m"}
+    with nontrain_batch(BATCH, "data", __file__, title, outputs=["results/v8/exact/"], links=[],
+                        version=LAT.PROBLEM_VERSION):
+        log(f"pipeline start (problem {LAT.PROBLEM_VERSION})")
         ts = [thread(endpoints, [("calib", s) for s in SCENS] + [("test", s) for s in SCENS]
                      + [("train", "lt"), ("train", "gt")], 20),
               thread(endpoints, [("train", "eq")], 10)]
@@ -110,11 +112,11 @@ def main() -> None:
             for s in SCENS:
                 wait(lambda: complete("test", s))
                 run(["src/scripts/latency_rl_runs.py", "--steps", str(STEPS), "--seeds", "1", "--scen", s,
-                     "--objectives", "lat", "--algos", "ppo,mask_ppo,lagrange_ppo,repair_ppo", "--space", LAT_BATCH,
+                     "--objectives", "lat", "--algos", "ppo,mask_ppo,lagrange_ppo,repair_ppo", "--space", SPACE[LAT_BATCH],
                      "--batch", LAT_BATCH, "--parallel", "4", "--checkpoints", "2500000",
                      "--variants", json.dumps({"big": ["--hp", json.dumps(HP)]}), "--skip-done",
-                     "--label", "latency-only · PPO 系 5M（曼哈顿）",
-                     "--title", "latency-only（曼哈顿距离）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，"
+                     "--label", "v8 latency-only · PPO 系 5M",
+                     "--title", "v8 latency-only（曼哈顿距离，只看距离）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，"
                                 "lr 3e-4），5M 环境步，seed 1"], f"driver_lat_{s}")
         ts.append(thread(lat_only))
         if not (E / "weights_auto.json").exists():
@@ -141,10 +143,10 @@ def main() -> None:
                 continue
             s = ready[0]
             run(["src/scripts/latency_rl_runs.py", "--steps", str(STEPS), "--seeds", "1", "--scen", s,
-                 "--objectives", "joint", "--algos", "ppo", "--space", TRAIN_BATCH, "--batch", TRAIN_BATCH,
+                 "--objectives", "joint", "--algos", "ppo", "--space", SPACE[TRAIN_BATCH], "--batch", TRAIN_BATCH,
                  "--parallel", "5", "--checkpoints", "2500000", "--variants", json.dumps(variants), "--skip-done",
-                 "--label", "joint 权重 · PPO 5M（曼哈顿）",
-                 "--title", f"joint 多组权重（曼哈顿距离）：PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1；"
+                 "--label", "v8 joint 权重 · PPO 5M",
+                 "--title", f"v8 joint 多组权重（曼哈顿距离，只看距离）：PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1；"
                             f"w_u = {', '.join(f'{w:g}' for w in W)}（按精确前沿自动选取）"], f"driver_{s}")
             left.remove(s)
         for t in ts:

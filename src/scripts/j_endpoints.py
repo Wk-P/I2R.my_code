@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "src" / "scripts"))
 FILES = {"train": "results/sup_diag/{scen}.json", "test": "data/testset_v6.0.4/{scen}.json",
          "calib": "data/valset_v6.1.0/{scen}.json"}
 from paper_rl import latency as _LAT  # noqa: E402
-OUT = _LAT.ENDPOINT_DIR   # results/j_endpoints (LAT_DIST=euclid) or results/j_endpoints_l1 (LAT_DIST=manhattan)
+OUT = _LAT.ENDPOINT_DIR   # results/v8/exact
 
 
 def one(job):
@@ -73,7 +73,7 @@ def main():
         jobs = [(a.scen, a.set, i, insts[i], tuple(ends[i])) for i in range(n) if i not in done]
     else:
         jobs = [(a.scen, a.set, i, insts[i]) for i in range(n) if i not in done]
-    print(f"[{a.set} {a.scen}{f' w_u={_LAT.J_W_AR:g}' if a.combined else ''} {_LAT.DIST}] {len(done)} done, {len(jobs)} to solve, {a.workers} workers", flush=True)
+    print(f"[{a.set} {a.scen}{f' w_u={_LAT.J_W_AR:g}' if a.combined else ''} {_LAT.PROBLEM_VERSION}] {len(done)} done, {len(jobs)} to solve, {a.workers} workers", flush=True)
     t0, k = time.time(), 0
     with Pool(a.workers) as pool, open(out, "a") as fh:
         for rec in pool.imap_unordered(one_combined if a.combined else one, jobs, chunksize=4):

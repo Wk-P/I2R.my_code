@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pick the joint weight sets automatically from the exact trade-off front (professors' feedback 2026-12-10).
 
-    LAT_DIST=manhattan .venv/bin/python src/scripts/j_weights_auto.py [--k 5] [--step 0.05] [--workers 20]
+    .venv/bin/python src/scripts/j_weights_auto.py [--k 5] [--step 0.05] [--workers 20]
 
 J = w_u AR_norm + (1 - w_u) (1 - L_norm), normalised per instance by its own AR-only / Latency-only exact solutions
 (paper_rl.latency.j_value). For every w_u on a grid (step, ..., 1 - step) the Combined (max J) exact solution of every
@@ -79,7 +79,7 @@ def main():
         n = sum(p[2] for p in pts.values())
         pooled.append((w, sum(p[0] * p[2] for p in pts.values()) / n, sum(p[1] * p[2] for p in pts.values()) / n))
     chosen = pick(pooled, a.k)
-    out = {"lat_dist": LAT.DIST, "set": "calib", "grid": grid, "k": a.k, "chosen_w_ar": chosen,
+    out = {"problem": LAT.PROBLEM_VERSION, "set": "calib", "grid": grid, "k": a.k, "chosen_w_ar": chosen,
            "front_pooled": [{"w_ar": w, "ar_norm": x, "lat_term": y} for w, x, y in pooled], "front_per_scenario": per,
            "rule": "grid weights nearest to the k interior equal-arc-length points of the pooled exact front"}
     p = LAT.ENDPOINT_DIR / "weights_auto.json"

@@ -72,8 +72,8 @@ def eval_one(job: dict) -> dict:
     from paper_rl.train import split_algo
 
     scen, obj, algo, n = job["scenario"], job["objective"], job["algo"], job["n"]
-    if job.get("lat_dist", "euclid") != LAT.DIST:          # the batch's driver sets LAT_DIST for its whole eval stage
-        raise RuntimeError(f"run trained with LAT_DIST={job.get('lat_dist', 'euclid')}, evaluator has {LAT.DIST}")
+    if job.get("problem") != LAT.PROBLEM_VERSION:           # never score a run against another problem definition
+        raise RuntimeError(f"run trained for problem {job.get('problem')}, evaluator has {LAT.PROBLEM_VERSION}")
     LAT.set_weight(job.get("j_w_ar") or 0.5)                # J and J* of the run's own weight
     t0 = time.time()
     insts = json.loads((ROOT / "data" / E.SETS[SPLIT][0] / f"{scen}.json").read_text())[:n]
@@ -167,7 +167,7 @@ def jobs_for(batch: str, n: int) -> list[dict]:
                         "step": step, "model": str(f), "sig": sig, "n": n, "final": final,
                         "lam": tr.get("final_lambda") if final else lam_ck.get(str(step)),
                         "lam_max": tr.get("lambda_max", lam_ck.get("lambda_max")),
-                        "lat_dist": res.get("lat_dist", "euclid"), "j_w_ar": res.get("j_w_ar")})
+                        "problem": res.get("problem"), "j_w_ar": res.get("j_w_ar")})
     return out
 
 

@@ -1,17 +1,17 @@
-"""Multi-client upload latency of a placement (shared by the exact solver and the RL environment).
+"""Client-to-ECU latency of a placement (shared by the exact solver and the RL environment).
 
 One source of truth for the simulated inputs of the utilisation / latency study: src/scripts/latency_ar_study.py (exact
-optima) and paper_rl.env.PlacementEnv(objective=...) (Masking + PPO) both build the request-weighted latency of an
-instance from here, so the same instance has the same inputs everywhere.
+optima) and paper_rl.env.PlacementEnv(objective=...) (Masking + PPO) both build the latency of an instance from here,
+so the same instance has the same inputs everywhere.
 
+Problem version v8 (PROBLEM_VERSION; professors' feedback 2026-12-10): latency is distance only.
 Inputs per instance (synthetic, seeded; see SIM): U client regions and the N ECUs at uniform coordinates in a square
-area; equivalent link length d_un = Manhattan distance |x_u - x_n| + |y_u - y_n| (km; LAT_DIST=euclid: the Euclidean
-distance of the runs before 2026-12-10); requests q_um ~ Poisson(Lambda w_u p_m a_um).
-Latency = propagation latency only (no processing / transmission term). One request of service m from region u to
-ECU n: ell_unm = d_un / v. Request-weighted mean over all requests of a placement x (n(m) = ECU of m):
-    L = D / v,   D = sum_um q_um d_{u n(m)} / Q   (request-weighted distance, km)
-so every objective and every ratio of latencies is the same in D and in L. D = sum_m W[m][n(m)] with
-W[m][n] = sum_u q_um d_un / Q.
+area (20 km x 20 km, read as a grid); d_un = Manhattan distance |x_u - x_n| + |y_u - y_n| (km). Every client region
+accesses every service; request counts play no part. Latency = propagation only (no upload / processing term).
+Service m on ECU n(m) serves all U regions; its latency term is the sum of their distances, sum_u d_{u n(m)}. The
+latency of a placement x is that sum over all services, reported as the mean per (region, service) pair:
+    D = (1 / (U M)) sum_m sum_u d_{u n(m)}   (km),   L = D / v
+Minimising D = minimising the plain sum of Manhattan distances. D = sum_m W[m][n(m)], W[m][n] = sum_u d_un / (U M).
 
 Objectives (thesis notation):
     ar     AR
@@ -38,20 +38,13 @@ SIM = {
     "area_km": 20.0,                # square service area, side length (km): a metropolitan region
     "regions": 10,                  # client regions U
     "v_km_per_s": 2.0e5,            # propagation speed in optical fibre, ~2/3 c (km/s): 1 km = 5 us
-    "requests_per_instance": 10_000,  # expected total requests per instance (one observation window)
-    "zipf_s": 0.8,                  # service popularity ~ rank^-s, random rank order per instance
-    "region_weight_sigma": 0.5,     # region activity ~ LogNormal(0, sigma)
-    "affinity_sigma": 0.75,         # region-service affinity ~ LogNormal(0, sigma): different mixes per region
     "seed_base": 1_200_000_000,     # input seed = base + set * 100_000_000 + scenario * 10_000_000 + instance id
     # test = data/testset_v6.0.4, calib = data/valset_v6.1.0, train = RL training pool (results/sup_diag), index = position
     "set_offset": {"test": 0, "calib": 1, "train": 2},
 }
-# Distance d_un between client region u and ECU n (2026-12-10 professors' feedback: Manhattan, |dx| + |dy|).
-# LAT_DIST = manhattan | euclid (the Euclidean model of the runs before 2026-12-10); each has its own endpoint files.
-DIST = os.environ.get("LAT_DIST", "euclid")
-assert DIST in ("manhattan", "euclid"), DIST
-# no link is longer than the area diagonal: 0 <= d_un, D <= D_CAP_KM (Manhattan diagonal 2A, Euclidean sqrt(2) A)
-D_CAP_KM = SIM["area_km"] * (2.0 if DIST == "manhattan" else math.sqrt(2.0))
+PROBLEM_VERSION = "v8.0.0"   # written to every run / batch / exact file; results of another version are refused
+# no link is longer than the Manhattan diagonal of the area: 0 <= d_un, D <= D_CAP_KM
+D_CAP_KM = 2.0 * SIM["area_km"]
 
 
 def input_seed(scen: str, which: str, idx: int) -> int:
@@ -59,45 +52,36 @@ def input_seed(scen: str, which: str, idx: int) -> int:
 
 
 def simulate_inputs(N: int, M: int, seed: int) -> dict:
-    """Coordinates (km) of U client regions and N ECUs, uniform in the square; distance d[u][n] (DIST: Manhattan / Euclidean) as the
-    equivalent link length; Poisson request counts q[u][m] with mean Lambda * w_u * p_m * a_um (normalised)."""
+    """Coordinates (km) of U client regions and N ECUs, uniform in the square, and the Manhattan distance d[u][n] (km).
+    M is unused (kept for the callers' signature)."""
     rng = np.random.default_rng(seed)
     U, A = SIM["regions"], SIM["area_km"]
     reg = rng.uniform(0, A, size=(U, 2))
     ecu = rng.uniform(0, A, size=(N, 2))
-    diff = reg[:, None, :] - ecu[None, :, :]
-    d = np.abs(diff).sum(axis=2) if DIST == "manhattan" else np.linalg.norm(diff, axis=2)
-    pop = (1.0 + rng.permutation(M)) ** -SIM["zipf_s"]
-    w = rng.lognormal(0.0, SIM["region_weight_sigma"], size=U)
-    aff = rng.lognormal(0.0, SIM["affinity_sigma"], size=(U, M))
-    lam = w[:, None] * pop[None, :] * aff
-    lam *= SIM["requests_per_instance"] / lam.sum()
-    q = rng.poisson(lam)
-    return {"region_xy": reg.round(4).tolist(), "ecu_xy": ecu.round(4).tolist(), "d": d, "q": q}
+    d = np.abs(reg[:, None, :] - ecu[None, :, :]).sum(axis=2)
+    return {"region_xy": reg.round(4).tolist(), "ecu_xy": ecu.round(4).tolist(), "d": d}
 
 
-def latency_coeffs(d: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, int]:
-    """W[m][n] = sum_u q_um d_un / Q, so that D(x) = sum_mn W[m][n] x_mn (km)."""
-    Q = int(q.sum())
-    return (q.T @ d) / Q, Q
+def latency_coeffs(d: np.ndarray, M: int) -> tuple[np.ndarray, int]:
+    """W[m][n] = sum_u d_un / (U M) for every service m, so that D(x) = sum_mn W[m][n] x_mn (km); also U M."""
+    U = d.shape[0]
+    return np.repeat(d.sum(0)[None, :] / (U * M), M, axis=0), U * M
 
 
 def instance_latency(inst: dict, scen: str, which: str, idx: int) -> tuple[np.ndarray, np.ndarray]:
-    """(W [M, N], share [M]) of an instance in its original service order. share_m = Q_m / Q.
-    Explicit inputs inst["latency_inputs"] = {"d": U x N, "q": U x M} override the seeded ones (diagnostic instances)."""
+    """(W [M, N], share [M]) of an instance in its original service order; share_m = 1 / M (every service weighs the
+    same). Explicit inputs inst["latency_inputs"] = {"d": U x N} override the seeded ones (diagnostic instances)."""
+    M = len(inst["SVCs"])
     li = inst.get("latency_inputs")
-    if li is not None:
-        d, q = np.asarray(li["d"], dtype=float), np.asarray(li["q"], dtype=float)
-    else:
-        s = simulate_inputs(len(inst["ECUs"]), len(inst["SVCs"]), input_seed(scen, which, idx))
-        d, q = s["d"], s["q"]
-    W, Q = latency_coeffs(d, q)
-    return W, q.sum(0) / Q
+    d = (np.asarray(li["d"], dtype=float) if li is not None
+         else simulate_inputs(len(inst["ECUs"]), M, input_seed(scen, which, idx))["d"])
+    W, _ = latency_coeffs(d, M)
+    return W, np.full(M, 1.0 / M)
 
 
 # ── J: per-instance normalisation (spec frozen 2026-12-09) ──────────────────────────────────────────────────────
 # Each instance i has two exact (ILP) endpoints: its AR-only solution (AR_ar, L_ar) and its Latency-only solution
-# (AR_lat, L_lat) (src/scripts/j_endpoints.py -> results/j_endpoints/<set>_<scen>.jsonl). Latency = propagation only,
+# (AR_lat, L_lat) (src/scripts/j_endpoints.py -> results/v8/exact/<set>_<scen>.jsonl). Latency = propagation only,
 # L = D / v, so every latency ratio below is the same in D (km) and in L (ms).
 #     AR_norm = (AR - AR_lat) / (AR_ar - AR_lat)          L_norm = (L - L_lat) / (L_ar - L_lat)
 #     J       = 0.5 * AR_norm + 0.5 * (1 - L_norm)        both endpoints: J = 0.5;  J <= 1 (AR <= AR_ar, L >= L_lat)
@@ -111,7 +95,7 @@ J_W_AR = float(os.environ.get("J_W_AR", "0.5"))
 TOL_AR = 1e-6                                       # AR (dimensionless) span below which the AR term is degenerate
 TOL_D_KM = 1e-6                                     # D span (km; = 5e-6 us of latency) below which the latency term is
 REWARD_EPS = 0.01                                   # degenerate; REWARD_EPS: floor of the joint success reward
-ENDPOINT_DIR = ROOT / "results" / ("j_endpoints_l1" if DIST == "manhattan" else "j_endpoints")
+ENDPOINT_DIR = ROOT / "results" / "v8" / "exact"     # AR-only / Latency-only endpoints and Combined per weight
 _ENDS: dict = {}
 
 
@@ -124,11 +108,7 @@ def set_weight(w: float) -> None:
 
 
 def combined_path(which: str, scen: str) -> Path:
-    """Combined (max J) exact solutions of a set for the current weight: Euclidean (before 2026-12-10, w_u = 0.5 only)
-    combined_<set>_<scen>.jsonl; Manhattan combined_w<w_u>_<set>_<scen>.jsonl."""
-    if DIST == "euclid":
-        assert J_W_AR == 0.5, "Euclidean Combined solutions exist for w_u = 0.5 only"
-        return ENDPOINT_DIR / f"combined_{which}_{scen}.jsonl"
+    """Combined (max J) exact solutions of a set for the current weight w_u."""
     return ENDPOINT_DIR / f"combined_w{J_W_AR:g}_{which}_{scen}.jsonl"
 
 

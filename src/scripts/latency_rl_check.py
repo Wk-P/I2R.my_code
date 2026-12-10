@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Checks of the latency-aware RL environment and network (v7) before any training.
+"""Checks of the latency-aware RL environment and network (v8) before any training.
 
     .venv\\Scripts\\python.exe src\\scripts\\latency_rl_check.py
 
 1. hand example (2 ECUs, 2 services, 1 region): AR, D, J (per-instance endpoints) and the three success rewards by hand;
-2. ILP = env = evaluation: the Combined exact placements (results/j_endpoints/combined_test_<scen>.jsonl, first 200
+2. ILP = env = evaluation: the Combined exact placements (results/v8/exact/combined_w<w>_test_<scen>.jsonl, first 200
    per scenario) replayed in the env give the ILP's AR, D and J; rewards = latency.success_reward; J* >= 0.5;
 3. rewards: every success reward in [0, 1], every failure (EXIT) < 0, on random masked rollouts;
 4. observation: same shape for the three objectives; the policy network runs on it (forward pass).
@@ -46,17 +46,17 @@ def hand() -> None:
     """2 ECUs, 2 services, 1 region, hypothetical endpoints ep: AR, D, the ar / lat / joint rewards and J by hand;
     J = 0.5 at both endpoints; the degenerate rule (both spans 0: J = 1 at the optimum, else 0)."""
     base = {"ECUs": [100, 50], "SVCs": [40, 30], "conflict_sets": [],
-            "latency_inputs": {"d": [[0.0, 10.0]], "q": [[300, 100]]}}
-    ep = (0.7, 3.0, 0.4, 0.0)                                          # AR_ar, D_ar, AR_lat, D_lat (hypothetical)
+            "latency_inputs": {"d": [[0.0, 10.0]]}}
+    ep = (0.7, 6.0, 0.4, 0.0)                                          # AR_ar, D_ar, AR_lat, D_lat (hypothetical)
     inst = dict(base, j_endpoints=ep)
-    for alloc, ar, d in (([0, 1], 0.5, 2.5), ([0, 0], 0.7, 0.0)):
+    for alloc, ar, d in (([0, 1], 0.5, 5.0), ([0, 0], 0.7, 0.0)):   # v8: D = (0 + 10) / (U M)
         for obj, want in (("ar", ar), ("lat", 1 - d / LAT.D_CAP_KM)):
             r, info = play(env_for([inst], "eq", "test", obj), 0, alloc)
             assert abs(r - want) < 1e-6 and abs(info["d_km"] - d) < 1e-9 and abs(info["ar"] - ar) < 1e-6, (alloc, obj, r, info)
-        J = 0.5 * (ar - 0.4) / 0.3 + 0.5 * (1 - (d - 0.0) / 3.0)
+        J = 0.5 * (ar - 0.4) / 0.3 + 0.5 * (1 - (d - 0.0) / 6.0)
         r, _ = play(env_for([inst], "eq", "test", "joint"), 0, alloc)
         assert abs(r - (max(J, 0) + LAT.REWARD_EPS)) < 1e-6 and abs(LAT.j_value(ar, d, ep) - J) < 1e-12, (r, J)   # env AR is float32
-    assert LAT.j_value(0.7, 3.0, ep) == 0.5 and LAT.j_value(0.4, 0.0, ep) == 0.5        # both endpoints: J = 0.5
+    assert LAT.j_value(0.7, 6.0, ep) == 0.5 and LAT.j_value(0.4, 0.0, ep) == 0.5        # both endpoints: J = 0.5
     dg = (0.7, 0.0, 0.7, 0.0)
     assert LAT.j_value(0.7, 0.0, dg) == 1.0 and LAT.j_value(0.5, 2.5, dg) == 0.0 and LAT.degenerate(dg)
     assert abs(2.5 / LAT.SIM["v_km_per_s"] * 1e6 - 12.5) < 1e-9          # 2.5 km = 12.5 us

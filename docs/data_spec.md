@@ -3,6 +3,23 @@
 > 2026-10-13 起（v5.0.4 及以后的批次）。字段名由用户规定：**RL_algorithm、strategies、seeds**，其余一律放进 **params**。
 > v5.0.3（schema 2，字段名 learner / mechanism）由新看板后端换算成本规范显示；更早的批次只在旧看板（/classic/）。
 
+## 0. 系列与目录（2026-12-10 起）
+
+当前系列 **v8**（问题版本 `v8.0.0`，`paper_rl.latency.PROBLEM_VERSION`）：AR 不变；客户端到 ECU 的距离为曼哈顿距离
+`d_un = |x_u − x_n| + |y_u − y_n|`（20 km × 20 km 区域按网格理解）；时延只看距离、与请求次数无关：
+`D = (1/(U·M)) Σ_m Σ_u d_{u,n(m)}`（每个 service 的所有 client 距离之和，再按 client × service 取平均；最小化 D 等价于最小化距离之和），`L = D / v`。
+
+| 内容 | 位置 |
+|---|---|
+| v8 精确解（AR-only / Latency-only 端点、各权重 Combined、`weights_auto.json`） | `results/v8/exact/` |
+| v8 训练批次结果 | `results/v8/<批次>/<scenario>/<dir>/<exp_id>/`（manifest 的 `results_space` = `v8/<批次>`） |
+| v8 批次 manifest | `logs/v8_<批次>/manifest.json`，`version` = `8.0.0-<批次名>`，`params.problem` = `v8.0.0` |
+| 训练池（各系列共用） | `results/sup_diag/` |
+| v7 及更早的结果（欧氏距离 / 按请求数加权时延） | `results/archive/v7/`（只移动，未删除）；散落的日志与脚本在 `results/archive/v7/_loose/` |
+| v7 批次 manifest | 仍在 `logs/<批次>/`，`results_space` 已改为 `archive/v7/<space>`，并以 `.panel.json` 标为「已归档」 |
+
+每个 run 的 `run.json` 记 `params.problem`；评估脚本遇到与当前代码不同的问题版本直接报错，不同口径的结果不会混在一起。
+
 ## 1. 字段
 
 | 字段 | 取值 | 说明 |

@@ -51,11 +51,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from shared.batch_manifest import TrainingBatch  # noqa: E402
+from paper_rl import latency as LAT  # noqa: E402
 from shared.paths import new_exp_id  # noqa: E402
 
 PY = sys.executable
 BASE = ["--net", "graph", "--reward", "ar_pen", "--gamma", "1.0", "--full-episode", "--train-pool", "results/sup_diag/{scen}.json", "--test-set", "data/testset_v6.0.4/{scen}.json"]
-VERSION = "7.0.0"
+VERSION = LAT.PROBLEM_VERSION.removeprefix("v")      # 8.0.0: the problem version (paper_rl.latency)
 # Per-algorithm settings of the original 12-group experiment (v5.0.3 / v5.3.x): lambda_max per learner from the v5.0.3
 # sweep, DQN / DDQN epsilon 1.0 -> 0 over a fixed 2M steps, PPO 6 epochs per update, EXIT only with Masking.
 LAMBDA_MAX = {"ppo": "2", "dqn": "1", "ddqn": "5"}
@@ -147,7 +148,7 @@ class Manifest:
                   "full_episode": True, "exit_action": "maskable",
                   "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps,
                   "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps",
-                  "lat_dist": os.environ.get("LAT_DIST", "euclid")}   # 2026-12-10: Manhattan for new batches
+                  "problem": LAT.PROBLEM_VERSION}   # v8: Manhattan distance, latency independent of requests
         if a.checkpoints:
             params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
         # the batch's evaluation stages (docs/data_spec.md §2.1); each stage reports itself in logs/<batch>/eval/
@@ -157,7 +158,7 @@ class Manifest:
         title = old.get("title") or {"zh": a.space, "en": a.space}
         if a.title:
             title = {"zh": a.title, "en": a.title_en or a.title}
-        self.tb.start(old.get("purpose", "main"), __file__, version=old.get("version") or f"{VERSION}-{a.space}",
+        self.tb.start(old.get("purpose", "main"), __file__, version=old.get("version") or f"{VERSION}-{a.batch}",
                       results_space=a.space, title=title, label=a.label or old.get("label") or a.space,
                       RL_algorithm=list(dict.fromkeys(split(x)[1].upper() for x in algos)),
                       strategies=list(dict.fromkeys(NAME[split(x)[0]] for x in algos)), seeds=seeds, scenarios=scens,

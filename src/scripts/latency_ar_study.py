@@ -246,7 +246,7 @@ def run_instance(job: tuple) -> dict:
     c, e, conf = inst["ECUs"], inst["SVCs"], [list(s) for s in inst["conflict_sets"]]
     seed = input_seed(scen, which, idx)
     sim = simulate_inputs(len(c), len(e), seed)
-    W, Q = latency_coeffs(sim["d"], sim["q"])
+    W, Q = latency_coeffs(sim["d"], len(e))
     ev = lambda a: dict(evaluate(a, c, e, conf, W), alloc=a)
     mdl = Model(c, e, conf, W)
     t0 = time.time()
@@ -295,18 +295,18 @@ def calibrate(rows: list[dict]) -> dict:
 def selftest(n_inst: int = 40) -> None:
     """Exhaustive enumeration on tiny instances (N=4, M=6: 4096 placements) vs. the MILP of every scheme, plus a
     hand-checkable 2x2 example."""
-    # hand example: ECUs c=(100, 50) at x=0 and x=10 km; services e=(40, 30), no conflict; one region at x=0 asking
-    # 300 requests of service 0 and 100 of service 1. Placing both on ECU 0: AR = 0.7, D = 0 km.
-    # Service 1 on ECU 1: AR = (0.4 + 0.6)/2 = 0.5, D = 100*10/400 = 2.5 km -> L_prop = 12.5 us.
-    W, Q = latency_coeffs(np.array([[0.0, 10.0]]), np.array([[300, 100]]))
+    # hand example (v8): ECUs c=(100, 50) at x=0 and x=10 km; services e=(40, 30), no conflict; one region at x=0.
+    # Placing both on ECU 0: AR = 0.7, D = 0 km. Service 1 on ECU 1: AR = (0.4 + 0.6)/2 = 0.5,
+    # D = (0 + 10) / (1 * 2) = 5 km -> L_prop = 25 us.
+    W, Q = latency_coeffs(np.array([[0.0, 10.0]]), 2)
     r = evaluate([0, 1], [100, 50], [40, 30], [], W)
-    assert Q == 400 and abs(r["AR"] - 0.5) < 1e-12 and abs(r["D_km"] - 2.5) < 1e-12, r
-    assert abs(r["D_km"] / SIM["v_km_per_s"] * 1e6 - 12.5) < 1e-9
+    assert Q == 2 and abs(r["AR"] - 0.5) < 1e-12 and abs(r["D_km"] - 5.0) < 1e-12, r
+    assert abs(r["D_km"] / SIM["v_km_per_s"] * 1e6 - 25.0) < 1e-9
     r = evaluate([0, 0], [100, 50], [40, 30], [], W)
     assert abs(r["AR"] - 0.7) < 1e-12 and r["D_km"] == 0.0
     assert not evaluate([0, 0], [100, 50], [40, 30], [[0, 1]], W)["feasible"]      # privacy conflict
     assert not evaluate([1, 1], [100, 50], [40, 30], [], W)["feasible"]            # capacity
-    print("hand example: AR 0.5 / 0.7, D 2.5 km = 12.5 us, constraint checks  OK")
+    print("hand example: AR 0.5 / 0.7, D 5 km = 25 us, constraint checks  OK")
 
     rng = np.random.default_rng(7)
     bad, checked = 0, 0
@@ -316,23 +316,24 @@ def selftest(n_inst: int = 40) -> None:
         e = [int(v) for v in rng.choice(np.arange(10, 100, 5), M)]
         conf = [sorted(set(int(v) for v in rng.choice(M, 2, replace=False))) for _ in range(3)]
         sim = simulate_inputs(N, M, 10_000 + t)
-        W, _ = latency_coeffs(sim["d"], sim["q"])
+        W, _ = latency_coeffs(sim["d"], len(e))
         allp = [evaluate(list(a), c, e, conf, W) for a in itertools.product(range(N), repeat=M)]
         feas = [p for p in allp if p["feasible"]]
         if not feas:
             continue
         checked += 1
-        scale = {"s_ar": 0.05, "s_d": 1.0, "ar_lo": 0.7, "d_lo": 5.0}
         ar_bf = max(p["AR"] for p in feas)
         ar_bf_d = min(p["D_km"] for p in feas if p["AR"] >= ar_bf - 1e-9)
         d_bf = min(p["D_km"] for p in feas)
         d_bf_ar = max(p["AR"] for p in feas if p["D_km"] <= d_bf + 1e-9)
-        j_bf = max(score(p["AR"], p["D_km"], scale) for p in feas)
+        ep = (ar_bf, ar_bf_d, d_bf_ar, d_bf)                             # brute-force J endpoints (per instance)
+        from paper_rl import latency as LATJ
+        j_bf = max(LATJ.j_value(p["AR"], p["D_km"], ep) for p in feas)
         ev = lambda a: dict(evaluate(a, c, e, conf, W), alloc=a)
         mdl = Model(c, e, conf, W)
-        a, l, cb = solve_ar_only(mdl, ev), solve_latency_only(mdl, ev), solve_combined(mdl, ev, scale)
+        a, l, cb = solve_ar_only(mdl, ev), solve_latency_only(mdl, ev), solve_combined_j(mdl, ev, ep)
         ok = (abs(a["AR"] - ar_bf) < 1e-7 and abs(a["D_km"] - ar_bf_d) < 1e-5 and abs(l["D_km"] - d_bf) < 1e-5
-              and abs(l["AR"] - d_bf_ar) < 1e-7 and abs(score(cb["AR"], cb["D_km"], scale) - j_bf) < 1e-5
+              and abs(l["AR"] - d_bf_ar) < 1e-7 and abs(LATJ.j_value(cb["AR"], cb["D_km"], ep) - j_bf) < 1e-5
               and a["feasible"] and l["feasible"] and cb["feasible"] and a["proven"] and l["proven"] and cb["proven"])
         if not ok:
             bad += 1
@@ -412,8 +413,7 @@ def main() -> None:
             (out / f"inputs_{scen}.json").write_text(json.dumps(
                 [{"instance": i, "input_seed": input_seed(scen, "test", i),
                   **{k: v_ for k, v_ in simulate_inputs(len(x["ECUs"]), len(x["SVCs"]), input_seed(scen, "test", i)).items()
-                     if k in ("region_xy", "ecu_xy")},
-                  "q": simulate_inputs(len(x["ECUs"]), len(x["SVCs"]), input_seed(scen, "test", i))["q"].tolist()}
+                     if k in ("region_xy", "ecu_xy")}}
                  for i, x in enumerate(load(TEST_FILE, scen, a.n_test))]), encoding="utf-8")
     (out / "scales.json").write_text(json.dumps(scales, indent=2), encoding="utf-8")
     cfg["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
