@@ -499,13 +499,10 @@ class PlacementEnv(gym.Env):
         return r
 
     def _phi_now(self) -> float:
-        ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in self.jend)
-        sa, sd = ar_ar - ar_lat, d_ar - d_lat
-        wa = (LAT.J_W_AR if sd > LAT.TOL_D_KM else 1.0) / sa if sa > LAT.TOL_AR else 0.0   # the weights of j_value
-        wd = ((1.0 - LAT.J_W_AR) if sa > LAT.TOL_AR else 1.0) / sd if sd > LAT.TOL_D_KM else 0.0
+        wa, wd = LAT.j_coeffs(self.jend)                    # the weights of j_value
         phi = -wd * self.d_legal
         if self.j_shape == "ard" and self.legal_ecus:
-            phi += wa * (self.legal_ru / len(self.legal_ecus) - ar_lat)
+            phi += wa * (self.legal_ru / len(self.legal_ecus) - (0.0 if LAT.J_SPEC == "raw" else float(self.jend[2])))
         return phi
 
     def step(self, action: int):

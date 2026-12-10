@@ -1,0 +1,22 @@
+# v8.1 问题定义（paper_rl.latency 读取；PROBLEM_CONFIG 环境变量可指定别的文件）
+version: v8.1.0
+desc: >-
+  在 v8（曼哈顿距离，时延只看距离）基础上只改 joint 目标（2026-12-11）：J = w_ar·ar_objective + w_lat·lat_objective，
+  w_lat = 1 − w_ar，权重在 calib 精确前沿上自动选取、每组单独训练；ar_objective = AR（本身在 [0, 1]），
+  lat_objective = 1 − D / 40 km（40 km = 20 km 区域的曼哈顿直径，任何放置都落在 (0, 1)）；不再逐实例归一化。
+  AR-only / Latency-only 精确解与 v8 相同（复用 results/v8/exact），latency-only 结果不受影响。
+joint:
+  spec: raw              # raw: J = w·AR + (1 − w)·(1 − D / d_ref_km)；per_instance: v8.0 的逐实例端点归一化
+  d_ref_km: 40.0         # = 2 × area_km，曼哈顿直径
+sim:
+  area_km: 20.0          # 正方形区域边长（km）
+  regions: 10            # client 区域数 U
+  v_km_per_s: 2.0e+5     # 光纤传播速度（km/s，约 2/3 c）：1 km = 5 us
+  seed_base: 1200000000  # 输入种子 = base + set_offset × 1e8 + 场景 × 1e7 + 实例号
+  set_offset: {test: 0, calib: 1, train: 2}
+sets:                    # 各实例集的规模（精确解按此判断是否求完）
+  test:  {size: 5000,  file: "data/testset_v6.0.4/{scen}.json", desc: 测试集}
+  calib: {size: 500,   file: "data/valset_v6.1.0/{scen}.json",  desc: 校准 / 验证集（自动选权重用）}
+  train: {size: 50000, file: "results/sup_diag/{scen}.json",    desc: RL 训练池}
+exact_dir: results/v8/exact     # AR-only / Latency-only 端点（与 v8 相同）
+combined_dir: results/v8.1/combined   # 各权重 Combined（max J）精确解 + weights_auto.json

@@ -62,6 +62,7 @@ def main():
     insts = json.loads((ROOT / FILES[a.set].format(scen=a.scen)).read_text())
     n = min(a.n or len(insts), len(insts))
     OUT.mkdir(parents=True, exist_ok=True)
+    _LAT.COMBINED_DIR.mkdir(parents=True, exist_ok=True)
     if a.w is not None:
         _LAT.set_weight(a.w)
     out = _LAT.combined_path(a.set, a.scen) if a.combined else OUT / f"{a.set}_{a.scen}.jsonl"

@@ -220,14 +220,11 @@ def solve_combined(mdl: Model, ev, scale: dict) -> dict:
 
 
 def solve_combined_j(mdl: Model, ev, ep) -> dict:
-    """max J (paper_rl.latency.j_value, normalised by this instance's own endpoints ep = AR_ar, D_ar, AR_lat, D_lat):
+    """max J (paper_rl.latency.j_value; per_instance spec: normalised by this instance's own endpoints ep):
     for every k, J is affine in (F / k, D): max F / (k s_AR) * w - D / s_D * (1 - w), a degenerate term dropped;
     the best J over the feasible k wins (ties -> higher AR)."""
     from paper_rl import latency as LATJ
-    ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
-    sa, sd = ar_ar - ar_lat, d_ar - d_lat
-    wa = (LATJ.J_W_AR if sd > LATJ.TOL_D_KM else 1.0) / sa if sa > LATJ.TOL_AR else 0.0
-    wd = ((1.0 - LATJ.J_W_AR) if sa > LATJ.TOL_AR else 1.0) / sd if sd > LATJ.TOL_D_KM else 0.0
+    wa, wd = LATJ.j_coeffs(ep)                      # J = wa AR - wd D + const (raw spec: w, (1 - w) / d_ref_km)
     if wa == 0.0 and wd == 0.0:                     # both endpoints coincide: that placement is the optimum
         wa, wd = 1.0, 1e-3
     mdl.statuses = []

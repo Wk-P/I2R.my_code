@@ -11,7 +11,7 @@ calibration instance (data/valset_v6.1.0, all three scenarios) is solved with sr
 the grid weights nearest to the k interior equal-arc-length points of that front (arc length 1/(k+1), ..., k/(k+1)),
 so the trained weight sets spread evenly over the trade-off instead of bunching where the front is flat.
 
-Output: <ENDPOINT_DIR>/weights_auto.json: the grid front per scenario and pooled, and the chosen weights. RL runs then
+Output: <COMBINED_DIR>/weights_auto.json: the grid front per scenario and pooled, and the chosen weights. RL runs then
 use train.py --j-w-ar <w_u>; the test-set Combined solutions per chosen weight: j_endpoints.py --set test --combined --w.
 """
 from __future__ import annotations
@@ -32,11 +32,19 @@ SCENS = ("lt", "eq", "gt")
 
 
 def front_point(scen: str, w: float) -> tuple[float, float, int]:
-    """Mean (AR_norm, 1 - L_norm) of the Combined solutions of the calibration set at weight w."""
+    """Mean (ar term, lat term) of the Combined solutions of the calibration set at weight w.
+    per_instance spec: (AR_norm, 1 - L_norm), degenerate instances left out. raw spec: the same coordinates computed
+    from the set's MEAN endpoints (AR_ar, D_ar, AR_lat, D_lat), i.e. the raw (AR, 1 - D / d_ref) front rescaled to
+    (0, 1) only to spread the chosen weights evenly; J itself is not normalised."""
     LAT.set_weight(w)
     ends = LAT.endpoints(scen, "calib")
+    recs = list(map(json.loads, LAT.combined_path("calib", scen).read_text().splitlines()))
+    if LAT.J_SPEC == "raw":
+        ar_ar, d_ar, ar_lat, d_lat = np.nanmean(ends[[r["instance"] for r in recs]], axis=0)
+        ar, d = np.mean([r["AR"] for r in recs]), np.mean([r["D_km"] for r in recs])
+        return float((ar - ar_lat) / (ar_ar - ar_lat)), float(1.0 - (d - d_lat) / (d_ar - d_lat)), len(recs)
     a, l = [], []
-    for r in map(json.loads, LAT.combined_path("calib", scen).read_text().splitlines()):
+    for r in recs:
         ar_ar, d_ar, ar_lat, d_lat = ends[r["instance"]]
         sa, sd = ar_ar - ar_lat, d_ar - d_lat
         if sa <= LAT.TOL_AR or sd <= LAT.TOL_D_KM:           # degenerate instance: no trade-off, not on the front
@@ -79,10 +87,11 @@ def main():
         n = sum(p[2] for p in pts.values())
         pooled.append((w, sum(p[0] * p[2] for p in pts.values()) / n, sum(p[1] * p[2] for p in pts.values()) / n))
     chosen = pick(pooled, a.k)
-    out = {"problem": LAT.PROBLEM_VERSION, "set": "calib", "grid": grid, "k": a.k, "chosen_w_ar": chosen,
+    out = {"problem": LAT.PROBLEM_VERSION, "j_spec": LAT.J_SPEC, "d_ref_km": LAT.D_REF_KM, "set": "calib", "grid": grid, "k": a.k, "chosen_w_ar": chosen,
            "front_pooled": [{"w_ar": w, "ar_norm": x, "lat_term": y} for w, x, y in pooled], "front_per_scenario": per,
            "rule": "grid weights nearest to the k interior equal-arc-length points of the pooled exact front"}
-    p = LAT.ENDPOINT_DIR / "weights_auto.json"
+    LAT.COMBINED_DIR.mkdir(parents=True, exist_ok=True)
+    p = LAT.COMBINED_DIR / "weights_auto.json"
     p.write_text(json.dumps(out, indent=2))
     print(f"chosen w_u: {chosen}  ->  {p}")
     for w, x, y in pooled:

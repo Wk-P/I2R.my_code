@@ -97,6 +97,8 @@ class TorchPlacementBatch:
     @staticmethod
     def j_value(ar, d, e):
         """latency.j_value, batched: e = R x 4 endpoints (AR_ar, D_ar, AR_lat, D_lat)."""
+        if LAT.J_SPEC == "raw":
+            return LAT.J_W_AR * ar + (1.0 - LAT.J_W_AR) * (1.0 - d / th.full_like(d, LAT.D_REF_KM))
         sa, sd = e[:, 0] - e[:, 2], e[:, 1] - e[:, 3]
         oka, okd = sa > LAT.TOL_AR, sd > LAT.TOL_D_KM
         ta = (ar - e[:, 2]) / th.where(oka, sa, th.ones_like(sa))

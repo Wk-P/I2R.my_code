@@ -151,7 +151,8 @@ def driver_args(t: dict, scen: str | None, parent: str | None, weights: list[flo
 class Problem:
     def __init__(self, path: str):
         self.p = yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
-        self.exact = ROOT / self.p["exact_dir"]
+        self.exact = ROOT / self.p["exact_dir"]                               # AR-only / Latency-only endpoints
+        self.comb = ROOT / self.p.get("combined_dir", self.p["exact_dir"])    # Combined per weight, weights_auto.json
 
     def size(self, which: str) -> int:
         return int(self.p["sets"][which]["size"])
@@ -165,7 +166,7 @@ class Problem:
             return 0
 
     def weights(self) -> list[float] | None:
-        p = self.exact / "weights_auto.json"
+        p = self.comb / "weights_auto.json"
         return [float(w) for w in json.loads(p.read_text())["chosen_w_ar"]] if p.exists() else None
 
 
@@ -215,13 +216,13 @@ class Scheduler:
             grid = [round(float(x), 4) for x in _arange(w.get("step", 0.05))]
             scens = ("lt", "eq", "gt")
             s.total = len(grid) * len(scens) + 1
-            s.done = sum(P.lines(P.exact / f"combined_w{g:g}_calib_{sc}.jsonl") >= P.size("calib")
+            s.done = sum(P.lines(P.comb / f"combined_w{g:g}_calib_{sc}.jsonl") >= P.size("calib")
                          for g in grid for sc in scens) + (P.weights() is not None)
         elif s.kind == "combined":
             W = P.weights() or []
             n = P.size(w["set"])
             s.total = len(W) * n or None
-            s.done = sum(min(P.lines(P.exact / f"combined_w{x:g}_{w['set']}_{w['scen']}.jsonl"), n) for x in W)
+            s.done = sum(min(P.lines(P.comb / f"combined_w{x:g}_{w['set']}_{w['scen']}.jsonl"), n) for x in W)
         elif s.kind == "train":
             t = load(w["config"])
             d = t["driver"]
@@ -255,7 +256,7 @@ class Scheduler:
             n = self.prob.size(w["set"])
             return [[PY, "src/scripts/j_endpoints.py", "--set", w["set"], "--scen", w["scen"], "--combined",
                      "--w", repr(float(x)), "--workers", str(w.get("workers", 12))] for x in W
-                    if Problem.lines(self.prob.exact / f"combined_w{x:g}_{w['set']}_{w['scen']}.jsonl") < n]
+                    if Problem.lines(self.prob.comb / f"combined_w{x:g}_{w['set']}_{w['scen']}.jsonl") < n]
         if s.kind == "train":
             t = load(w["config"])
             return [[PY, DRIVER, *driver_args(t, w.get("scen"), self.batch, self.prob.weights())]]
@@ -427,7 +428,8 @@ def cmd_start(a) -> int:
     common = dict(config=cfg, config_path=c["_path"], desc=c["desc"], label=c["label"], unit=unit, launched_by="exp")
     if c["kind"] == "pipeline":
         BM.write(c["batch"], **BM.plan(c["batch"], "data", __file__, {"zh": c["title"], "en": c.get("title_en") or c["title"]},
-                                       outputs=[yaml.safe_load((ROOT / c["problem"]).read_text())["exact_dir"] + "/"],
+                                       outputs=sorted({yaml.safe_load((ROOT / c["problem"]).read_text())[k] + "/" for k in ("exact_dir", "combined_dir")
+                                                if k in yaml.safe_load((ROOT / c["problem"]).read_text())}),
                                        version=yaml.safe_load((ROOT / c["problem"]).read_text())["version"]),
                  status="queued", created_at=BM._now(), finished_at=None, error=None, **common)
     (LOGS / c["batch"]).mkdir(parents=True, exist_ok=True)

@@ -848,7 +848,9 @@ def main():
             "anneal": a.anneal or None, "net_size": {"d": a.d or 128, "layers": a.layers or 3, "heads": a.heads or 4},
             "n_epochs": C.PPO_N_EPOCHS if a.n_epochs is None else a.n_epochs, "target_kl": a.target_kl} if learner == "ppo" else {}),
         "hp": json.loads(a.hp) if a.hp else None, "val": val_summary(ev),
-        "objective": a.objective, "j_spec": "per-instance endpoints, J = 0.5 AR_norm + 0.5 (1 - L_norm), joint reward max(J,0)+0.01" if a.objective else None,
+        "objective": a.objective, "j_spec": (f"raw J = {LAT.J_W_AR:g} AR + {1 - LAT.J_W_AR:g} (1 - D / {LAT.D_REF_KM:g} km)" if LAT.J_SPEC == "raw" else
+                   f"per-instance endpoints, J = {LAT.J_W_AR:g} AR_norm + {1 - LAT.J_W_AR:g} (1 - L_norm)")
+                  + ", joint reward max(J,0)+0.01" if a.objective else None,
         **({"lat_eval": {"d_km_successful": round(float(np.mean([e["d_km"] for e in ok])), 6) if ok else None}}
            if a.objective else {}),
         "train_count": len(train), "test_count": len(test),

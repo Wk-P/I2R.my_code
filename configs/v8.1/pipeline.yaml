@@ -1,0 +1,29 @@
+kind: pipeline
+batch: v81_joint
+label: v8.1 joint 流水线
+title: v8.1 joint（J = w·AR + (1 − w)·(1 − D/40 km)）：自动选权重 → 各权重 test Combined → joint 多权重 PPO 训练 + 评估
+desc: >-
+  只改 joint 目标：AR 用原值，时延项用 1 − D/40 km，不再逐实例归一化。AR-only / Latency-only 端点复用 v8（已求完）；
+  先在 calib 精确前沿上自动选 5 组权重，再求各场景 test 在每个权重下的 Combined 精确解，求完即启动该场景的 joint 训练。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all         # 任何一步失败：停掉所有正在运行的步骤（含子进程），批次标为失败
+steps:
+  - id: weights
+    lane: weights
+    run: weights
+    with: {k: 5, step: 0.05, workers: 12}
+    desc: "在 calib 精确前沿上自动选 5 组权重 w_ar（网格步长 0.05，逐个权重求 calib Combined）"
+  - id: "combined_test_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [weights]
+    lane: combined
+    run: combined
+    with: {set: test, scen: "{scen}", workers: 12}
+    desc: "求 test {scen} 在每个选定权重下的 Combined（max J）精确解"
+  - id: "joint_train_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [weights, "combined_test_{scen}"]
+    lane: joint_driver
+    run: train
+    with: {config: configs/v8.1/joint_w_ppo_5m.yaml, scen: "{scen}"}
+    desc: "joint 多权重训练 + 评估（{scen}）"

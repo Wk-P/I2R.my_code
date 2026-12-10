@@ -41,7 +41,16 @@ SPLIT = os.environ.get("CKPT_SPLIT", "val")   # val | test (set by --split)
 OUT = "ckpt_eval.json" if SPLIT == "val" else f"ckpt_eval_{SPLIT}.json"
 
 
-LAT_J_SPEC = 2          # 2: per-instance endpoints, J = 0.5 AR_norm + 0.5 (1 - L_norm) (2026-12-09); 1 = scenario scales
+def _j_spec() -> int:
+    """1 = scenario scales; 2 = per-instance endpoints (2026-12-09); 3 = raw J = w AR + (1 - w)(1 - D / d_ref_km)
+    (v8.1, 2026-12-11), from the problem config (PROBLEM_CONFIG, as paper_rl.latency reads it)."""
+    import yaml
+    from pathlib import Path as _P
+    cfg = _P(os.environ.get("PROBLEM_CONFIG") or _P(__file__).resolve().parents[2] / "configs" / "v8" / "problem.yaml")
+    return 3 if ((yaml.safe_load(cfg.read_text()) or {}).get("joint") or {}).get("spec") == "raw" else 2
+
+
+LAT_J_SPEC = _j_spec()
 TARGET = 0.05           # pass: primary gap <= 5%, relative for every objective (joint (J* - J) / J*, 2026-12-10)
 
 

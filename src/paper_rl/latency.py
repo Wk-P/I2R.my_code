@@ -16,8 +16,11 @@ Minimising D = minimising the plain sum of Manhattan distances. D = sum_m W[m][n
 Objectives (thesis notation):
     ar     AR
     lat    -L          (equivalently -D)
-    joint  J = 0.5 AR_norm + 0.5 (1 - L_norm), normalised per instance by its own AR-only / Latency-only exact
-           solutions (see j_value below)
+    joint  J = w_ar ar_objective + w_lat lat_objective, w_lat = 1 - w_ar (one run per weight set); the two terms
+           by problem.yaml joint.spec (see j_value below):
+             raw           (v8.1, 2026-12-11)  ar_objective = AR (already in [0, 1]), lat_objective = 1 - D / d_ref_km
+                           (d_ref_km = 40 = the Manhattan diameter of the 20 km area: in (0, 1) for every placement)
+             per_instance  (v8.0)              AR_norm and 1 - L_norm, normalised by the instance's own exact endpoints
 """
 from __future__ import annotations
 
@@ -93,7 +96,12 @@ J_W_AR = float(os.environ.get("J_W_AR", "0.5"))
 TOL_AR = 1e-6                                       # AR (dimensionless) span below which the AR term is degenerate
 TOL_D_KM = 1e-6                                     # D span (km; = 5e-6 us of latency) below which the latency term is
 REWARD_EPS = 0.01                                   # degenerate; REWARD_EPS: floor of the joint success reward
-ENDPOINT_DIR = ROOT / PROBLEM["exact_dir"]     # AR-only / Latency-only endpoints and Combined per weight
+ENDPOINT_DIR = ROOT / PROBLEM["exact_dir"]     # AR-only / Latency-only endpoints (independent of the J spec)
+COMBINED_DIR = ROOT / PROBLEM.get("combined_dir", PROBLEM["exact_dir"])   # Combined per weight + weights_auto.json
+# J spec (problem.yaml joint): "raw" J = w AR + (1 - w)(1 - D / D_REF_KM); "per_instance" (v8.0) as described above
+J_SPEC = (PROBLEM.get("joint") or {}).get("spec", "per_instance")
+D_REF_KM = float((PROBLEM.get("joint") or {}).get("d_ref_km", D_CAP_KM))
+assert J_SPEC in ("raw", "per_instance"), J_SPEC
 _ENDS: dict = {}
 
 
@@ -107,7 +115,7 @@ def set_weight(w: float) -> None:
 
 def combined_path(which: str, scen: str) -> Path:
     """Combined (max J) exact solutions of a set for the current weight w_u."""
-    return ENDPOINT_DIR / f"combined_w{J_W_AR:g}_{which}_{scen}.jsonl"
+    return COMBINED_DIR / f"combined_w{J_W_AR:g}_{which}_{scen}.jsonl"
 
 
 def endpoints(scen: str, which: str) -> np.ndarray:
@@ -127,7 +135,10 @@ def endpoints(scen: str, which: str) -> np.ndarray:
 
 
 def j_value(ar: float, d_km: float, ep) -> float:
-    """J of a complete placement (AR, D) of an instance with endpoints ep = (AR_ar, D_ar, AR_lat, D_lat)."""
+    """J of a complete placement (AR, D) of an instance with endpoints ep = (AR_ar, D_ar, AR_lat, D_lat)
+    (raw spec: ep unused)."""
+    if J_SPEC == "raw":
+        return J_W_AR * ar + (1.0 - J_W_AR) * (1.0 - d_km / D_REF_KM)
     ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
     if not np.isfinite([ar_ar, d_ar, ar_lat, d_lat]).all():
         raise ValueError("instance without J endpoints")
@@ -141,7 +152,21 @@ def j_value(ar: float, d_km: float, ep) -> float:
     return 1.0 if ar >= ar_ar - TOL_AR and d_km <= d_lat + TOL_D_KM else 0.0
 
 
+def j_coeffs(ep) -> tuple[float, float]:
+    """(a, b) with J = a * AR - b * D + const for every placement of the instance (degenerate per-instance terms
+    dropped as in j_value); used by the Combined ILP (max a F / k - b D), shaping and Repair."""
+    if J_SPEC == "raw":
+        return J_W_AR, (1.0 - J_W_AR) / D_REF_KM
+    ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
+    sa, sd = ar_ar - ar_lat, d_ar - d_lat
+    wa = (J_W_AR if sd > TOL_D_KM else 1.0) / sa if sa > TOL_AR else 0.0
+    wd = ((1.0 - J_W_AR) if sa > TOL_AR else 1.0) / sd if sd > TOL_D_KM else 0.0
+    return wa, wd
+
+
 def degenerate(ep) -> bool:
+    if J_SPEC == "raw":
+        return False                                # raw J has no per-instance span
     ar_ar, d_ar, ar_lat, d_lat = (float(x) for x in ep)
     return ar_ar - ar_lat <= TOL_AR or d_ar - d_lat <= TOL_D_KM
 
@@ -150,7 +175,7 @@ def success_reward(objective: str, ar: float, d_km: float, ep=None) -> float:
     """Terminal reward of a complete feasible placement:
         ar     AR                                   (the existing ar_pen success branch)
         lat    1 - D / D_CAP_KM                     (= 1 - L / L_CAP; L_CAP = latency over the area diagonal)
-        joint  max(J, 0) + REWARD_EPS               (J per instance, see j_value)
+        joint  max(J, 0) + REWARD_EPS               (see j_value; raw J is > 0 already)
     Every failure (EXIT, violation) keeps ar_pen's -(1 - valid / M) <= -1/M < 0, so every success ranks above it."""
     if objective == "ar":
         return ar
