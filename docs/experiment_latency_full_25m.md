@@ -136,6 +136,7 @@ setsid nohup .venv/bin/python src/scripts/latency_rl_runs.py \
 - **15M 矩阵**（种子 1）：同一个矩阵，预算更低，用的是旧版 Mask PPO。本批次以 25M 取代它作为主表。
 - **Mask PPO 延长训练**：35M（种子 1、2）和 50M（种子 1）。从 35M 到 50M，各处相对差距的提升都不到 1 个百分点，所以种子 2 停在了 35M。这部分只作为补充分析。
 - **10M Mask PPO 三种子**（`latency_rl_probe10m`）：用来说明种子方差。
+- **Combined 列重训**（`latency_joint_25m`，2026-12-10）：本批次的 joint 列按旧的场景统一尺度训练，已作废；按 2026-12-09 冻结的 J 规格（逐实例 ILP 端点）重训 36 个 run，设置与本批次完全相同，5000 个 test 实例评估。已用 manifest 的 `merge` 并入本批次主表（`docs/data_spec.md` §2.2）：主表 Combined 列显示重训结果，本批次原 joint run 标为「已替换」，只作历史记录。
 
 ## 10. 待办
 

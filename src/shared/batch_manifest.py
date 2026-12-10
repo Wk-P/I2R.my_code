@@ -85,6 +85,20 @@ def eval_stage(batch: str, stage: str, **fields) -> Path:
     return p
 
 
+def merge_into(batch: str, source: str, objectives: list[str], note: str | None = None) -> Path:
+    """Declare that `batch`'s main table takes `objectives` from batch `source` (docs/data_spec.md §2.2): the panel
+    shows source's runs of those objectives in batch's results / matrix, and batch's own runs of them as superseded.
+    Nothing is copied or deleted. Replaces an earlier declaration for the same source; validated before writing."""
+    p = LOGS / batch / "manifest.json"
+    man = json.loads(p.read_text(encoding="utf-8"))
+    merge = [m for m in man.get("merge") or [] if m.get("batch") != source]
+    merge.append({"batch": source, "objectives": list(objectives), "note": note, "at": _now()})
+    bad = validate({**man, "merge": merge})
+    if bad:
+        raise ValueError(f"logs/{batch}/manifest.json breaks docs/data_spec.md: " + "; ".join(bad))
+    return write(batch, merge=merge)
+
+
 def plan(batch: str, purpose: str, script: str, title: dict, depends_on=(), report_dir: str | None = None,
          outputs=(), logs=None, inputs=(), version: str | None = None, links=()) -> dict:
     """The fixed fields of a non-training manifest (docs/data_spec.md §6)."""
@@ -139,6 +153,13 @@ def validate(man: dict) -> list[str]:
         if r.get("exp_id") in seen:
             bad.append(f"run {r.get('key')}: exp_id {r.get('exp_id')} twice")
         seen.add(r.get("exp_id"))
+    for m in man.get("merge") or []:
+        if not isinstance(m, dict) or not isinstance(m.get("batch"), str) or not m.get("objectives"):
+            bad.append(f"merge entry {m!r}: needs batch and objectives")
+        elif m["batch"] == man.get("batch"):
+            bad.append("merge entry names the batch itself")
+        elif not (LOGS / m["batch"] / "manifest.json").is_file():
+            bad.append(f"merge entry: no batch {m['batch']}")
     for s in man.get("evaluation") or []:
         if not isinstance(s, dict) or not s.get("stage") or not s.get("set"):
             bad.append(f"evaluation entry {s!r}: needs stage and set")
