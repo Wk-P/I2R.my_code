@@ -20,17 +20,22 @@ steps:
     run: endpoints
     with: {set: test, scen: "{scen}", workers: 20}
     desc: "求 test {scen} 的 AR-only / Latency-only 精确解"
-  - id: "ep_train_{scen}"
-    foreach: {scen: [lt, gt]}
+  - id: ep_train_lt
     lane: solver_main
     run: endpoints
-    with: {set: train, scen: "{scen}", workers: 20}
-    desc: "求训练池 {scen} 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
+    with: {set: train, scen: lt, workers: 20}
+    desc: "求训练池 lt 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
   - id: ep_train_eq
     lane: solver_side
     run: endpoints
     with: {set: train, scen: eq, workers: 10}
     desc: "求训练池 eq 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
+  # gt 放在 solver_side、排在 eq 之后（eq 约 3.5 小时先求完）：不再排在 lt 后面等 solver_main（lt 训练池最慢）
+  - id: ep_train_gt
+    lane: solver_side
+    run: endpoints
+    with: {set: train, scen: gt, workers: 10}
+    desc: "求训练池 gt 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
   - id: weights
     after: [ep_calib_lt, ep_calib_eq, ep_calib_gt]
     lane: weights
