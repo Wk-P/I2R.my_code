@@ -490,7 +490,10 @@ def cmd_status(a) -> int:
                 print("  runs: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items(), key=lambda x: str(x[0]))) + f"（共 {len(runs)}）")
                 for s in sorted((LOGS / b / "eval").glob("*.json")):
                     e = json.loads(s.read_text())
-                    print(f"  评估 {e.get('stage')}: {e.get('status')}  {e.get('runs_done', 0)}/{e.get('runs_total', '?')} 个 run")
+                    st, nd = e.get("status"), e.get("runs_done") or 0
+                    if st == "finished" and nd < len(runs):          # an earlier pass over fewer runs (as the panel)
+                        st = "partial" if nd else "pending"
+                    print(f"  评估 {e.get('stage')}: {st}  {nd}/{len(runs)} 个 run")
             continue
         d = json.loads(p.read_text())
         age = time.time() - d.get("heartbeat", 0)
