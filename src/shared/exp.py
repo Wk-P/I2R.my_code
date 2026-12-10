@@ -478,7 +478,19 @@ def cmd_status(a) -> int:
     names = [a.batch] if a.batch else [p.parent.name for p in LOGS.glob("*/progress.json")]
     for b in names:
         p = LOGS / b / "progress.json"
-        if not p.exists():
+        if not p.exists():                       # a training batch (no steps): its runs from the manifest
+            m = LOGS / b / "manifest.json"
+            if m.exists():
+                man = json.loads(m.read_text())
+                runs = man.get("runs") or []
+                cnt = {}
+                for r in runs:
+                    cnt[r.get("status")] = cnt.get(r.get("status"), 0) + 1
+                print(f"\n{b}  {man.get('desc') or ''}"[:120])
+                print("  runs: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items(), key=lambda x: str(x[0]))) + f"（共 {len(runs)}）")
+                for s in sorted((LOGS / b / "eval").glob("*.json")):
+                    e = json.loads(s.read_text())
+                    print(f"  评估 {e.get('stage')}: {e.get('status')}  {e.get('runs_done', 0)}/{e.get('runs_total', '?')} 个 run")
             continue
         d = json.loads(p.read_text())
         age = time.time() - d.get("heartbeat", 0)
