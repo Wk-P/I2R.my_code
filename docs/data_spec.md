@@ -89,7 +89,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 2. run 的 `params` 中值为 `null` 表示尚未确定（例如等待同批次扫描的 `lambda_max`），确定后驱动回填。
 3. `depends_on` 列出要等待的组名；组内 run 全部结束之前，依赖它的 run 显示为「等待」。
 4. `driver_pid`：驱动还活着、run 尚未全部完成时，批次显示为「运行中」。
-5. `purpose` 取值：`main` 正式 / `smoke` 冒烟 / `sweep` 扫描 / `tune` 调参（Optuna 等），以及 §6 的不训练批次 `eval` / `diag` / `data`。**`tune` 批次有 run，算训练批次**（看板按 run 和驱动判断状态）；驱动结束后即视为「已完成」，被剪枝的 trial 不算中断。tune 批次的 `params` 还需要：`trials`（计划 trial 数）、`eval_every`、`target`（`{"completion", "gap"}`）、`value`（目标函数的写法）。
+5. `purpose` 取值：`main` 正式 / `smoke` 冒烟 / `sweep` 扫描 / `tune` 调参（Optuna 等），以及 §6 的不训练批次 `eval` / `diag` / `data`。**`tune` 批次有 run，算训练批次**（看板按 run 和驱动判断状态）；驱动结束后即视为「已完成」，被剪枝的 trial 不算中断。tune 批次的 `params` 还需要：`trials`（计划 trial 数）、`eval_every`、`target`（`{"gap"}`：g 达到即算「命中」，默认 0.05）、`value`（目标函数的写法）、`gap`（用的 gap 字段）。tune 批次另有 `study.json`，见 §2.3。
 6. 驱动用 `driver_script`（相对仓库根的路径）配合 `driver_pid`，看板凭这两项判断驱动是否还在运行；只写 `driver_pid` 是错误。
 7. smoke 批次：`purpose: "smoke"`，批次名以 `_smoke` 结尾；数据写 `results/smoke/`，报告写 `logs/<批次名>/report/`。
 8. 报告目录（正式批次 `paper_contents/v<版本>/`）除 `report.md` / `report.en.md` 外，还有给看板画图的 `report_data.json`（学习曲线、计时）和 `lam_sweep_<算法>.json`（λ_max 扫描）。
@@ -122,6 +122,25 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 - 写入：`batch_manifest.merge_into(<原批次>, <来源批次>, [目标...], note)`（会校验：来源批次存在、不是自身）。
 - 看板：原批次的结果表 / 矩阵 / 结果页中，这些目标的格子显示来源批次的 run（run 链接指向来源批次的结果目录）；原批次自己这些目标的 run 标为「已替换」，只出现在「全部 run」里作历史记录。
 - 原批次的**训练**段仍只统计它自己的 run；来源批次照常单独显示。
+
+### 2.3 调参 study（`logs/<批次名>/study.json`，tune 批次）
+
+`tune_latency.py` 在每个评估点和每个 trial 结束时重写这个文件（先写临时文件再替换），看板的「调参」页只读它。
+
+```
+{"schema": 1, "study", "space", "scenario", "objective", "algo", "steps", "eval_every", "n_val", "trials_planned",
+ "target", "value", "gap", "direction": "minimize", "best": <最好 trial 的编号或 null>,
+ "importance": {<参数>: <重要性>} | null,           # 至少 3 个 trial 完成后由 Optuna 计算
+ "updated_at",
+ "trials": [{"number", "state": "complete|pruned|running|fail|waiting", "exp_id", "params", "value",
+             "parts": {"auc", "final"}, "pruned_at", "hit_step", "train_s", "start", "end",
+             "curve": [{"step", "score", "auc", "completion", "j_gap_rel", "ar_gap", "lat_gap", "pass_rate", "wall_s"}]}]}
+```
+
+**打分（2026-12-10 定）**：调参用短步数（默认每个 trial 5M）快速筛参数，好参数 = 验证集相对 gap 降得快、降得多、最后低。
+- `score` = g = `ckpt_eval` 的 `gap_all`：全部验证实例的相对 gap；完成的实例取 min(gap, 1)（joint 即 (J* − max(J, 0)) / J*，与奖励 max(J, 0) + ε 一致），失败的实例取 1 + 未放置比例，所以任何失败都排在任何完成之后。
+- `auc` = 到该评估点为止 g 的平均（曲线下面积），每个评估点报给剪枝器。
+- trial 的 `value` = 0.5 × 全部评估点 g 的平均 + 0.5 × 最终 g，越低越好。
 
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
 
@@ -166,13 +185,13 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 |---|---|---|
 | `run.json` | train.py，开始时 | §3 |
 | `ckpt_<步数>_<exp_id>.zip` | train.py，到达 `--checkpoints` / `--eval-every` 时 | 中间模型；步数从本 run 开始算（`--resume` 续训的 run 也一样） |
-| `ckpt_eval.json` | `latency_ckpt_eval.py` 的 `store()`（tune_latency.py 每到一个评估点调用；`latency_ckpt_eval.py --batch` 事后补评估） | `{"schema": 1, "set": "val", "objective", "algo", "scenario", "steps": [{"step", "completion", "ar_gap", "lat_gap", "j_gap", "score", "wall_s", ...}]}`，按步数排序，最终模型也记为一步 |
+| `ckpt_eval.json` | `latency_ckpt_eval.py` 的 `store()`（tune_latency.py 每到一个评估点调用；`latency_ckpt_eval.py --batch` 事后补评估） | `{"schema": 1, "set": "val", "objective", "algo", "scenario", "steps": [{"step", "completion", "ar_gap", "lat_gap", "j_gap", "j_gap_rel", "gap_all", "score", "wall_s", ...}]}`，按步数排序，最终模型也记为一步 |
 | `test_eval.json` | `latency_test_sample.py` 的 `store()`（训练结束后对 run 补测试评估；`DIR@ckpt_<步数>` 评估检查点） | `{"schema": 1, "set": "testset_v6.0.4", "n": 1000, "objective", "scenario", "evals": {"final" \| "<步数>": {"completion", "ar_gap", "lat_gap", "j_gap", "ar_gap_best", "lat_gap_best", "ar_gap_le5", "model", "seconds", "evaluated_at"}}}`；测试集、贪心单次解码，gap 相对**同一目标**的精确解（joint 相对 Combined）。`best_of` 只是诊断，不作为结果 |
 | `results.json` | train.py，结束时 | 最终指标；有它才算 `done` |
 
 **结果的口径**：一个 run 的正式结果是 `test_eval.json` 里该目标的主指标——ar → `ar_gap`，lat → `lat_gap`，joint → J 相对 gap `j_gap_rel` = (J* − J) / J*（逐实例，J* = Combined 精确解，2026-12-10 定）；目标为三场景平均 ≤ 5%。`latency_ckpt_eval.py` 的 `ckpt_eval*.json` 里 joint 的 `gap` / `pass_rate` 自带 `"gap_kind": "rel"` 时按相对 gap 计；没有该字段的旧记录，joint 的 `gap` / `pass_rate` 是 J 点数（J* − J ≤ 0.05），看板对它们只显示 `j_gap_rel`，通过率标「旧口径」。看板结果表的大字显示它（有 `final` 用 `final`，否则用最后评估的检查点并标「@步数」）；没有 `test_eval.json` 的 run 才退回 `results.json` 的 AR 相对 gap。`ckpt_eval.json`（验证集）只用于训练过程中的曲线和选模型。
 
-看板对**任何状态**的 run 都读 `ckpt_eval.json` 的最后一步（运行中、被剪枝、中断的 run 也显示「@步数」的中间评估）。tune 的 trial 另外把 `score`、`score_step`、`completion`、`hit_step`、`hit_s`、`pruned_at`、`train_s` 和超参写进 manifest 里该 run 的 `params`。
+看板对**任何状态**的 run 都读 `ckpt_eval.json` 的最后一步（运行中、被剪枝、中断的 run 也显示「@步数」的中间评估）。tune 的 trial 另外把 `score`、`auc`、`score_step`、`completion`、`gap`、`hit_step`、`hit_s`、`pruned_at`、`train_s`、`value` 和超参写进 manifest 里该 run 的 `params`。
 
 ## 4. 看板
 
@@ -182,6 +201,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 - run 状态：`done` 已完成 / `running` 运行中 / `waiting` 等待 / `queued` 排队中 / `stopped` 已中断 / `skipped` 未运行。
 - **EXIT 只属于 maskable**：结果矩阵、变体表、「全部 run」、run 页只在 strategy = maskable 时显示 EXIT（为 0 也显示），其他 strategy 一律不显示这一项。
 - **λ 只属于 lagrangian**：λ 曲线、当前 λ / 末 λ、checkpoint 的 λ 只在 strategy = lagrangian 时显示；批次里没有 lagrangian 时 λ 列整列隐藏。
+- **调参页**（导航「调参」，`/tunes`、`/tunes/<批次名>`）：列出 tune 批次；单个 study 显示各 trial 的 g 曲线（最好 trial 加粗、被剪枝的虚线）、分数随 trial 与目前最好、参数与分数散点、参数重要性、全部 trial 表（分数、曲线均值、最新 g、相对 gap、完成率、超参，链接到 run 页）。数据只来自 §2.3 的 `study.json`；tune 批次的批次页仍照常显示训练和评估，并链接到调参页。
 
 ## 5. schema 2 的换算（只有 v5.0.3 及其 smoke）
 

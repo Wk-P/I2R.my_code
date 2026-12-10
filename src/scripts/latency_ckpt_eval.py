@@ -87,7 +87,7 @@ def eval_one(job: dict) -> dict:
     env = PlacementEnv(insts[:n], mech, "ar_pen", obs_mode="raw", full_episode=True, exit_action=mech == "mask",
                        objective=obj, lat_scen=scen, lat_set=E.SETS[SPLIT][1], **kw)
     E.rollout(model, env, 0)
-    ok, viol, exits, cap, priv = [], 0, 0, 0, 0
+    ok, viol, exits, cap, priv, fails = [], 0, 0, 0, 0, []
     for i in range(n):
         info, _, _ = E.rollout(model, env, i)
         c, p = info["capacity_violations"] > 0, info["conflict_violations"] > 0
@@ -100,6 +100,8 @@ def eval_one(job: dict) -> dict:
             jx = ex[(i, "Combined")]["J"] if obj == "joint" else float("nan")
             ok.append((ar, d, ep[0], ep[1], ep[2], ep[3], LAT.j_value(ar, d, ep), jx,
                        ex[(i, LAT.SCHEME[obj])]["AR"], ex[(i, LAT.SCHEME[obj])]["D_km"], LAT.degenerate(ep)))
+        else:
+            fails.append(1.0 - info["valid_placed"] / env.M)
     a = np.array(ok, dtype=float) if ok else np.zeros((0, 11))
     mean = lambda x: round(float(np.mean(x)), 6) if len(x) else None
     q = lambda x, p: round(float(np.percentile(x, p)), 6) if len(x) else None
@@ -107,12 +109,17 @@ def eval_one(job: dict) -> dict:
     # primary gap per instance (completed instances), each against the exact solution of the run's objective:
     #   ar: (AR* - AR) / AR*   lat: (L - L*) / L*   joint: (J* - J) / J* (relative; J* = Combined, per-instance J)
     g = (xar - ar) / xar if obj == "ar" else (d - xd) / xd if obj == "lat" else (jx - j) / jx
+    # gap_all: over ALL instances, ordered as the reward orders them (tuning score, tune_latency.py): a completed
+    # instance counts min(gap, 1) (joint: J clipped at 0, as the reward max(J, 0) + eps), a failure 1 + (1 - placed / M),
+    # so every failure ranks below every completion and a failure that placed more ranks above one that placed less
+    g_all = (float(np.minimum(g, 1.0).sum()) + sum(1.0 + f for f in fails)) / n if n else None
     rec = {"step": job["step"], "file": path.name, "sig": job["sig"], "j_spec": LAT_J_SPEC, "n": n,
            "n_completed": len(a), "completion": round(len(a) / n, 6), "viol": round(viol / n, 6),
            "cap_viol": round(cap / n, 6), "priv_viol": round(priv / n, 6), "exit": round(exits / n, 6),
            # primary: conditional gap on completed instances, and the pass rate over ALL instances
            "gap": mean(g), "gap_median": q(g, 50), "gap_p90": q(g, 90),
            "pass_rate": round(float((g <= TARGET).sum()) / n, 6), "target": TARGET, "gap_kind": "rel",
+           "gap_all": None if g_all is None else round(g_all, 6),
            "ar": mean(ar), "d_km": mean(d), "exact_ar": mean(xar), "exact_d_km": mean(xd),
            "ar_gap": mean((xar - ar) / xar) if obj != "joint" else mean((ar_ar - ar) / ar_ar),
            "lat_gap": mean((d - xd) / xd) if obj != "joint" else mean((d - d_lat) / d_lat),

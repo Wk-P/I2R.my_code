@@ -6,30 +6,35 @@ the three scenarios to three GPUs. Here a study is one --scen / --objective / --
 the settings of latency_rl_runs.py (algo_args + BASE: graph net, ar_pen, gamma 1, full episode, EXIT with Masking,
 --objective) plus the sampled constructor arguments (train.py --hp), saving a checkpoint every --eval-every steps.
 Each checkpoint is scored on the validation set (data/valset_v6.1.0, first --n instances, never the test set) by
-latency_ckpt_eval.eval_one, against the exact solution of the same objective:
+latency_ckpt_eval.eval_one, against the exact solution of the same objective, by the relative gap over ALL instances:
 
-    value = FAIL_WEIGHT * (1 - completion) + gap          lower is better
-    gap   = ar_gap (ar) | lat_gap (lat) | j_gap (joint, absolute J difference), over completely placed instances
+    g     = gap_all of latency_ckpt_eval: the relative gap over ALL instances, ordered as the reward orders them --
+            a completed instance counts min(gap, 1) (joint: (J* - max(J, 0)) / J*, J clipped at 0 as the reward
+            max(J, 0) + eps), a failure 1 + (1 - placed / M), so every failure ranks below every completion
+    gap   = ar_gap (ar) | lat_gap (lat) | j_gap_rel (joint, (J* - J) / J*): the unclipped mean over completely placed
+            instances, kept per checkpoint for the report
 
 completion counts an instance only if it is placed completely with no capacity / privacy violation and no EXIT; any
-other instance is a failure. The requirement is 100 % such instances, so the score is lexicographic: one failure out of
---n = 200 costs FAIL_WEIGHT / 200 = 5, more than any gap, so a setting with fewer failures always ranks first and the
-gap only decides between equal failure counts. "feasible" (completion == 1) is kept per checkpoint.
+other instance is a failure (the constraints stay hard). "feasible" (completion == 1) is kept per checkpoint.
 
-Goal: reach the result of the original 15M-step run in fewer steps / less time. --target COMPL,GAP (default: LT
-Mask-PPO joint at 15M of latency_full_15m, completion 0.98, J gap 0.731) marks every checkpoint "hit" when completion
->= COMPL and gap <= GAP; a trial records the first step and wall time it hits ("hit_step", "hit_s").
+Goal (2026-12-10): screen hyper-parameters fast on short runs (default 5M steps): the best setting is the one whose
+relative gap falls fastest, falls most and ends lowest. The trial's value combines the curve and its end:
 
-The value is reported to Optuna at every checkpoint (TPE sampler, median pruner); the trial's value is the one at --steps.
+    value = 0.5 * mean(g over the checkpoints) + 0.5 * g(final)                 lower is better
+
+The mean over the checkpoints is the area under the curve (fast descent = small area); with a common starting point the
+largest drop is the lowest end. At every checkpoint the running mean of g so far is reported to Optuna (TPE sampler,
+median pruner), so a trial that falls slower than the median by then is pruned. --target G marks a checkpoint "hit"
+when g <= G (default 0.05, the 5 % target); a trial records the first step and wall time it hits ("hit_step", "hit_s").
 Every trial's per-checkpoint records are kept as trial user attributes ("evals") and in its run directory's
 ckpt_eval.json (the latency_ckpt_eval.py format).
 
 Panel: the study is a batch, logs/<study name>/manifest.json (schema 3, as latency_rl_runs.py writes it), one run per
-trial: key trial<NNN>, params = objective + sampled hyper-parameters (+ score, hit_step, pruned_at as they come), status
-running / done / stopped (pruned) / failed; the trial's log is logs/<study name>/t<NNN>_<exp_id>.log.
+trial: key trial<NNN>, params = objective + sampled hyper-parameters (+ score, auc, value, hit_step, pruned_at as they
+come), status running / done / stopped (pruned) / failed; the trial's log is logs/<study name>/t<NNN>_<exp_id>.log.
 
-    setsid nohup .venv/bin/python src/scripts/tune_latency.py --scen lt --objective joint --algo mask_ppo \\
-        --trials 24 --steps 5000000 --eval-every 1000000 --parallel 4 > results/tune_latency_lt_joint_mask_ppo.log 2>&1 &
+    setsid nohup .venv/bin/python src/scripts/tune_latency.py --scen eq --objective joint --algo ppo \\
+        --trials 30 --steps 5000000 --eval-every 1000000 --parallel 6 > results/tune-eq-joint-ppo-5m.log 2>&1 &
     .venv/bin/python src/scripts/tune_latency.py --smoke                   # 2 trials, tiny budget, space tune_smoke
     .venv/bin/optuna-dashboard sqlite:///results/tune/latency.db
 """
@@ -55,9 +60,8 @@ from latency_rl_runs import BASE, NAME, PY, VERSION, algo_args, mps_start, split
 from shared.batch_manifest import TrainingBatch                              # noqa: E402
 from shared.paths import new_exp_id                                         # noqa: E402
 
-GAP = {"ar": "ar_gap", "lat": "lat_gap", "joint": "j_gap"}
-FAIL_WEIGHT = 1000.0   # per unit failure rate: one failure in 200 = 5 > any gap (j_gap < ~3, relative gaps < 1)
-NO_GAP = 10.0          # gap of a checkpoint that placed no instance completely
+GAP = {"ar": "ar_gap", "lat": "lat_gap", "joint": "j_gap_rel"}   # relative gap of every objective
+VALUE = "0.5 * mean(g over checkpoints) + 0.5 * g(final), g = gap_all (completed min(gap, 1), failure 1 + unplaced share)"
 
 
 def sample(trial: optuna.Trial, learner: str) -> dict:
@@ -68,8 +72,8 @@ def sample(trial: optuna.Trial, learner: str) -> dict:
                 "clip_range": trial.suggest_float("clip_range", 0.05, 0.3),
                 "ent_coef": trial.suggest_float("ent_coef", 1e-4, 2e-2, log=True),
                 "gae_lambda": trial.suggest_float("gae_lambda", 0.8, 1.0),
-                "batch_size": trial.suggest_categorical("batch_size", [128, 256, 512, 1024]),
-                "n_steps": trial.suggest_categorical("n_steps", [256, 512, 1024])}
+                "batch_size": trial.suggest_categorical("batch_size", [256, 512, 1024, 2048, 4096]),
+                "n_steps": trial.suggest_categorical("n_steps", [512, 1024, 2048, 4096])}   # x 40 envs per update
     return {"learning_rate": trial.suggest_float("learning_rate", 1e-5, 3e-3, log=True),
             "buffer_size": trial.suggest_categorical("buffer_size", [100_000, 300_000, 1_000_000]),
             "batch_size": trial.suggest_categorical("batch_size", [64, 128, 256]),
@@ -79,8 +83,8 @@ def sample(trial: optuna.Trial, learner: str) -> dict:
 
 
 def score(rec: dict, obj: str) -> float:
-    g = rec.get(GAP[obj])
-    return FAIL_WEIGHT * (1.0 - rec["completion"]) + (NO_GAP if g is None else g)
+    """g: the relative gap over all instances (latency_ckpt_eval gap_all)."""
+    return rec["gap_all"]
 
 
 def _eval(job: dict) -> dict:
@@ -105,8 +109,8 @@ class Manifest:
                       label=old.get("label") or f"Optuna · {a.scen.upper()} {a.algo} {a.objective}",
                       RL_algorithm=[learner.upper()], strategies=[NAME[mech]], seeds=[a.seed], scenarios=[a.scen],
                       params={"steps": a.steps, "eval_every": a.eval_every, "objectives": [a.objective], "algos": [a.algo],
-                              "trials": a.trials, "n_val": a.n, "target": {"completion": a.t_compl, "gap": a.t_gap},
-                              "value": f"{FAIL_WEIGHT:g} * (1 - completion) + {GAP[a.objective]}", "net": "graph",
+                              "trials": a.trials, "n_val": a.n, "target": {"gap": a.target},
+                              "value": VALUE, "gap": GAP[a.objective], "net": "graph",
                               "reward": "ar_pen", "gamma": 1.0, "full_episode": True, "parallel": a.parallel, "device": "cuda"})
         self.base = {"role": "main", "depends_on": [], "RL_algorithm": learner.upper(), "strategy": NAME[mech],
                      "seed": a.seed, "scenario": a.scen, "dir": a.algo}
@@ -122,6 +126,49 @@ class Manifest:
         self.tb.m["groups"][group] = {"algo": self.base["dir"], "objective": self.objective}
         self.tb.put_run({"key": group, "group": group, **self.base, "exp_id": exp_id, "status": status,
                          "params": {"objective": self.objective, "trial": number, **params}}, log=log)
+
+
+STUDY_KEYS = ("step", "score", "auc", "completion", "j_gap_rel", "ar_gap", "lat_gap", "pass_rate", "wall_s")
+_study_lock = threading.Lock()
+
+
+def write_study(study: optuna.Study, a, name: str, log_dir: Path, importance: bool = False) -> None:
+    """logs/<batch>/study.json for the panel's tuning page (docs/data_spec.md §2.3): every trial with its parameters,
+    its curve of g per checkpoint and its value; the parameter importances when asked (after a trial ends)."""
+    with _study_lock:
+        trials = []
+        for t in study.get_trials(deepcopy=False):
+            ua = t.user_attrs
+            trials.append({"number": t.number, "state": t.state.name.lower(), "exp_id": ua.get("exp_id"),
+                           "params": t.params, "value": t.value, "parts": ua.get("value_parts"),
+                           "pruned_at": ua.get("pruned_at"), "hit_step": ua.get("hit_step"), "train_s": ua.get("train_s"),
+                           "start": t.datetime_start.isoformat(timespec="seconds") if t.datetime_start else None,
+                           "end": t.datetime_complete.isoformat(timespec="seconds") if t.datetime_complete else None,
+                           "curve": [{k: e.get(k) for k in STUDY_KEYS} for e in ua.get("evals") or []]})
+        out = log_dir / "study.json"
+        old = D_read(out)
+        imp = old.get("importance")
+        if importance and sum(t["state"] == "complete" for t in trials) >= 3:
+            try:
+                imp = {k: round(v, 4) for k, v in optuna.importance.get_param_importances(study).items()}
+            except Exception as e:                                # noqa: BLE001 -- importance is optional
+                print(f"importance: {e}", flush=True)
+        done = [t for t in trials if t["state"] == "complete"]
+        best = min(done, key=lambda t: t["value"])["number"] if done else None
+        doc = {"schema": 1, "study": name, "space": a.space, "scenario": a.scen, "objective": a.objective, "algo": a.algo, "steps": a.steps,
+               "eval_every": a.eval_every, "n_val": a.n, "trials_planned": a.trials, "target": a.target, "value": VALUE,
+               "gap": GAP[a.objective], "direction": "minimize", "best": best, "importance": imp,
+               "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "trials": trials}
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1))
+        tmp.replace(out)
+
+
+def D_read(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 def make_objective(a, env_base: dict, pool: ProcessPoolExecutor, log_dir: Path, man: Manifest):
@@ -156,20 +203,23 @@ def make_objective(a, env_base: dict, pool: ProcessPoolExecutor, log_dir: Path, 
             rec["score"] = round(score(rec, a.objective), 6)
             rec["feasible"] = rec["completion"] == 1.0
             g = rec.get(GAP[a.objective])
-            rec["hit"] = rec["completion"] >= a.t_compl and g is not None and g <= a.t_gap
+            rec["hit"] = rec["score"] <= a.target
             if rec["hit"] and "hit_step" not in trial.user_attrs:
                 trial.set_user_attr("hit_step", step)
                 trial.set_user_attr("hit_s", rec["wall_s"])
                 man.set(trial.number, eid, "running", hit_step=step, hit_s=rec["wall_s"])
-            man.set(trial.number, eid, "running", score=rec["score"], score_step=step, completion=rec["completion"],
-                    gap=rec.get(GAP[a.objective]))
+            evals_g = [e["score"] for e in evals] + [rec["score"]]
+            rec["auc"] = round(sum(evals_g) / len(evals_g), 6)         # running mean of g: the curve so far
+            man.set(trial.number, eid, "running", score=rec["score"], auc=rec["auc"], score_step=step,
+                    completion=rec["completion"], gap=rec.get(GAP[a.objective]))
             rec["wall_s"] = round(time.time() - t0)
             evals.append(rec)
             trial.set_user_attr("evals", evals)
+            write_study(trial.study, a, log_dir.name, log_dir)
             with lock:
                 print(f"[{time.strftime('%H:%M:%S')}] trial {trial.number} {step:>10,} | compl {rec['completion']:.3f} "
-                      f"{GAP[a.objective]} {rec.get(GAP[a.objective])} | score {rec['score']:.4f}", flush=True)
-            return rec["score"]
+                      f"{GAP[a.objective]} {rec.get(GAP[a.objective])} | g {rec['score']:.4f} auc {rec['auc']:.4f}", flush=True)
+            return rec["auc"]
 
         try:
             todo = list(points)
@@ -191,8 +241,10 @@ def make_objective(a, env_base: dict, pool: ProcessPoolExecutor, log_dir: Path, 
                 man.set(trial.number, eid, "failed")
                 raise RuntimeError(f"trial {trial.number}: train.py exit {p.returncode} / no final model (log {log})")
             trial.set_user_attr("train_s", round(time.time() - t0))
-            v = check(a.steps, final)
-            man.set(trial.number, eid, "done", train_s=round(time.time() - t0))
+            auc = check(a.steps, final)
+            v = round(0.5 * auc + 0.5 * evals[-1]["score"], 6)
+            trial.set_user_attr("value_parts", {"auc": auc, "final": evals[-1]["score"]})
+            man.set(trial.number, eid, "done", train_s=round(time.time() - t0), value=v)
             return v
         finally:
             if p.poll() is None:
@@ -209,7 +261,8 @@ def main() -> None:
     ap.add_argument("--algo", default="mask_ppo", help="a train.py algorithm without Lagrange (mask_ppo, ppo, repair_dqn, ...)")
     ap.add_argument("--trials", type=int, default=24, help="finished trials the study should have")
     ap.add_argument("--steps", type=int, default=5_000_000)
-    ap.add_argument("--target", default="0.98,0.731", help="COMPL,GAP of the run to match (default LT mask_ppo joint 15M)")
+    ap.add_argument("--target", type=float, default=0.05, help="relative gap g that counts as a hit (5 %% target)")
+    ap.add_argument("--name", default=None, help="study / panel batch name (default tune-<scen>-<objective>-<algo>-<steps>m)")
     ap.add_argument("--eval-every", type=int, default=1_000_000)
     ap.add_argument("--parallel", type=int, default=4, help="concurrent trials (one GPU, CUDA MPS)")
     ap.add_argument("--n", type=int, default=200, help="validation instances")
@@ -219,13 +272,12 @@ def main() -> None:
                     help="list of full parameter dicts to run first (e.g. the defaults and known good settings)")
     ap.add_argument("--smoke", action="store_true")
     a = ap.parse_args()
-    a.t_compl, a.t_gap = map(float, a.target.split(","))
     if split(a.algo)[0] == "lagrange":
         sys.exit("Lagrange algorithms are not supported (the checkpoint score would need the multiplier)")
     if a.smoke:
         a.trials, a.steps, a.eval_every, a.parallel, a.n, a.startup = 2, 61_440, 20_480, 2, 20, 1
     a.space, a.poll = ("tune_smoke" if a.smoke else "tune_latency"), (2 if a.smoke else 20)
-    name = f"latency-{a.scen}-{a.objective}-{a.algo}" + ("-smoke" if a.smoke else "")
+    name = (a.name or f"tune-{a.scen}-{a.objective}-{a.algo}-{a.steps / 1e6:g}m") + ("-smoke" if a.smoke else "")
     log_dir = ROOT / "logs" / name                      # the panel's batch directory
     log_dir.mkdir(parents=True, exist_ok=True)
     (ROOT / "results" / "tune").mkdir(parents=True, exist_ok=True)
@@ -238,7 +290,7 @@ def main() -> None:
                                 pruner=optuna.pruners.MedianPruner(n_startup_trials=a.startup, n_warmup_steps=0))
     study.set_user_attr("search", {"scen": a.scen, "objective": a.objective, "algo": a.algo, "steps": a.steps,
                                    "eval_every": a.eval_every, "n_val": a.n, "seed": a.seed,
-                                   "target": [a.t_compl, a.t_gap], "value": f"{FAIL_WEIGHT:g} * (1 - completion) + {GAP[a.objective]} on valset_v6.1.0[:{a.n}]"})
+                                   "target": a.target, "value": f"{VALUE}, gap = {GAP[a.objective]} on valset_v6.1.0[:{a.n}]"})
     for params in json.loads(a.enqueue) if a.enqueue else []:
         study.enqueue_trial(params, skip_if_exists=True)
     left = a.trials - len([t for t in study.trials if t.state.is_finished()])
@@ -246,12 +298,14 @@ def main() -> None:
     with ProcessPoolExecutor(max(2, a.parallel), mp_context=mp.get_context("spawn")) as pool:
         if left > 0:
             study.optimize(make_objective(a, env, pool, log_dir, Manifest(a, name, log_dir)), n_trials=left, n_jobs=a.parallel,
-                           catch=(RuntimeError,), gc_after_trial=True)
+                           catch=(RuntimeError,), gc_after_trial=True,
+                           callbacks=[lambda st, _t: write_study(st, a, name, log_dir, importance=True)])
+    write_study(study, a, name, log_dir, importance=True)
     done = sorted((t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE), key=lambda t: t.value)
     for t in done[:5]:
         fin = (t.user_attrs.get("evals") or [{}])[-1]
         print(f"  trial {t.number:3d} value {t.value:.4f} compl {fin.get('completion')} feasible {fin.get('feasible')} train {t.user_attrs.get('train_s')}s {t.user_attrs.get('hp')}", flush=True)
-        print(f"      hit target at {t.user_attrs.get('hit_step')} steps / {t.user_attrs.get('hit_s')} s", flush=True)
+        print(f"      curve {t.user_attrs.get('value_parts')}, hit target at {t.user_attrs.get('hit_step')} steps / {t.user_attrs.get('hit_s')} s", flush=True)
 
 
 if __name__ == "__main__":
