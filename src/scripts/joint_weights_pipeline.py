@@ -8,7 +8,9 @@ non-training batch (docs/data_spec.md §6, purpose "data") that launches the tra
    training pool of every scenario (j_endpoints.py; resumable, solved instances are skipped).
 2. As soon as the calibration endpoints are complete: j_weights_auto.py picks the weight sets w_u from the exact front.
 3. Test-set Combined (max J) exact solutions of every chosen weight, per scenario once its test endpoints are complete.
-4. Per scenario, once its training-pool endpoints are complete: the driver batch joint_w_ppo_5m (PPO, big_batch
+4. Latency-only (no training-pool endpoints needed: reward 1 - D / D_cap), per scenario once calib and its test
+   endpoints are complete: the driver batch lat_l1_ppo_5m (PPO, Masking, Lagrangian, Repair PPO, big_batch, 5M, seed 1).
+5. Per scenario, once its training-pool endpoints are complete: the driver batch joint_w_ppo_5m (PPO, big_batch
    2048 / 1024, lr 3e-4, 5M env steps, one run per weight, seed 1); the driver evaluates val while training and test
    5000 after it.
 Every step's output is a log under logs/j_endpoints_l1/ (shown by the panel).
@@ -29,7 +31,7 @@ os.environ["LAT_DIST"] = "manhattan"                      # before paper_rl.late
 from paper_rl import latency as LAT  # noqa: E402
 from shared.batch_manifest import nontrain_batch  # noqa: E402
 
-BATCH, TRAIN_BATCH = "j_endpoints_l1", "joint_w_ppo_5m"
+BATCH, TRAIN_BATCH, LAT_BATCH = "j_endpoints_l1", "joint_w_ppo_5m", "lat_l1_ppo_5m"
 LOG = ROOT / "logs" / BATCH
 E = LAT.ENDPOINT_DIR
 SCENS = ("lt", "eq", "gt")
@@ -93,16 +95,28 @@ def thread(fn, *a) -> threading.Thread:
 
 def main() -> None:
     LOG.mkdir(parents=True, exist_ok=True)
-    title = {"zh": "曼哈顿距离精确解 + joint 多组权重流水线：端点（test / calib / 训练池）→ 自动选权重 → 各权重 Combined → "
-                   "PPO 训练批次 joint_w_ppo_5m",
+    title = {"zh": "曼哈顿距离精确解 + joint 多组权重流水线：端点（calib / test / 训练池）→ latency-only 批次 lat_l1_ppo_5m；"
+                   "自动选权重 → 各权重 Combined → PPO 训练批次 joint_w_ppo_5m",
              "en": "Manhattan exact solutions + joint weight-set pipeline: endpoints -> automatic weights -> Combined per "
                    "weight -> PPO training batch joint_w_ppo_5m"}
     with nontrain_batch(BATCH, "data", __file__, title, outputs=["results/j_endpoints_l1/"], links=[]):
         log("pipeline start (LAT_DIST=manhattan)")
-        ts = [thread(endpoints, [("test", s) for s in SCENS] + [("calib", s) for s in SCENS]
+        ts = [thread(endpoints, [("calib", s) for s in SCENS] + [("test", s) for s in SCENS]
                      + [("train", "lt"), ("train", "gt")], 20),
               thread(endpoints, [("train", "eq")], 10)]
         wait(lambda: all(complete("calib", s) for s in SCENS))
+
+        def lat_only():
+            for s in SCENS:
+                wait(lambda: complete("test", s))
+                run(["src/scripts/latency_rl_runs.py", "--steps", str(STEPS), "--seeds", "1", "--scen", s,
+                     "--objectives", "lat", "--algos", "ppo,mask_ppo,lagrange_ppo,repair_ppo", "--space", LAT_BATCH,
+                     "--batch", LAT_BATCH, "--parallel", "4", "--checkpoints", "2500000",
+                     "--variants", json.dumps({"big": ["--hp", json.dumps(HP)]}), "--skip-done",
+                     "--label", "latency-only · PPO 系 5M（曼哈顿）",
+                     "--title", "latency-only（曼哈顿距离）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，"
+                                "lr 3e-4），5M 环境步，seed 1"], f"driver_lat_{s}")
+        ts.append(thread(lat_only))
         if not (E / "weights_auto.json").exists():
             run(["src/scripts/j_weights_auto.py", "--k", "5", "--step", "0.05", "--workers", "12"], "weights_auto")
         W = json.loads((E / "weights_auto.json").read_text())["chosen_w_ar"]
