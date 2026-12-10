@@ -33,16 +33,14 @@ SCEN_INDEX = {"lt": 0, "eq": 1, "gt": 2}              # order of the existing in
 OBJECTIVES = ("ar", "lat", "joint")
 SCHEME = {"ar": "AR-only", "lat": "Latency-only", "joint": "Combined"}
 
-# ── simulation parameters (self-chosen; written to config.json and the report) ──────────────────────────────────
-SIM = {
-    "area_km": 20.0,                # square service area, side length (km): a metropolitan region
-    "regions": 10,                  # client regions U
-    "v_km_per_s": 2.0e5,            # propagation speed in optical fibre, ~2/3 c (km/s): 1 km = 5 us
-    "seed_base": 1_200_000_000,     # input seed = base + set * 100_000_000 + scenario * 10_000_000 + instance id
-    # test = data/testset_v6.0.4, calib = data/valset_v6.1.0, train = RL training pool (results/sup_diag), index = position
-    "set_offset": {"test": 0, "calib": 1, "train": 2},
-}
-PROBLEM_VERSION = "v8.0.0"   # written to every run / batch / exact file; results of another version are refused
+# ── problem definition: configs/<series>/problem.yaml (env PROBLEM_CONFIG), not hardcoded ─────────────────────────
+import yaml  # noqa: E402
+
+PROBLEM_CONFIG = Path(os.environ.get("PROBLEM_CONFIG") or ROOT / "configs" / "v8" / "problem.yaml")
+PROBLEM = yaml.safe_load(PROBLEM_CONFIG.read_text(encoding="utf-8"))
+SIM = PROBLEM["sim"]
+PROBLEM_VERSION = PROBLEM["version"]   # written to every run / batch; results of another version are refused
+SETS = PROBLEM["sets"]                 # {set: {size, file, desc}}
 # no link is longer than the Manhattan diagonal of the area: 0 <= d_un, D <= D_CAP_KM
 D_CAP_KM = 2.0 * SIM["area_km"]
 
@@ -95,7 +93,7 @@ J_W_AR = float(os.environ.get("J_W_AR", "0.5"))
 TOL_AR = 1e-6                                       # AR (dimensionless) span below which the AR term is degenerate
 TOL_D_KM = 1e-6                                     # D span (km; = 5e-6 us of latency) below which the latency term is
 REWARD_EPS = 0.01                                   # degenerate; REWARD_EPS: floor of the joint success reward
-ENDPOINT_DIR = ROOT / "results" / "v8" / "exact"     # AR-only / Latency-only endpoints and Combined per weight
+ENDPOINT_DIR = ROOT / PROBLEM["exact_dir"]     # AR-only / Latency-only endpoints and Combined per weight
 _ENDS: dict = {}
 
 

@@ -249,3 +249,26 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 | `runs` | 空列表 |
 
 看板：批次列表默认显示这几类（带「评估 / 诊断 / 数据」标签，进度列改为脚本与输入批次）；详情页只有「报告 / 日志」与「配置」两个页签，日志按原文显示。
+
+## 7. 统一接口：配置、启动、进度（2026-12-10 起，唯一允许的方式）
+
+所有实验工作（训练、精确解、选权重、评估、归档、流水线）都只能这样启动：
+
+```
+bin/exp start configs/<系列>/<实验>.yaml [--dry-run]   # 校验配置 → 写 manifest → systemd 托管运行
+bin/exp stop  <批次>                                   # 停止（含全部子进程）；面板上的「停止」按钮做同样的事
+bin/exp status [<批次>]                                # 单元与各步骤进度
+```
+
+- **配置**（`configs/`，不写死在代码里）：`kind: train`（一个训练批次，`driver` 即 latency_rl_runs.py 的参数）或
+  `kind: pipeline`（`steps`：`id`、`desc`、`run` = endpoints | weights | combined | train | script、`with`、`after` 依赖、
+  `lane` 同一 lane 顺序执行、`foreach` 展开）。`batch`、`label`、`title`、`desc` 必填；每一步必须有 `desc`。
+  问题定义在 `configs/<系列>/problem.yaml`（paper_rl.latency 读取）。
+- **manifest** 增加：`config`（完整配置）、`config_path`、`desc`、`unit`（systemd 单元 `exp-<批次>`）、`launched_by: "exp"`、
+  子批次的 `parent`。`exp start` 在任何进程运行前就写好 manifest，面板从第一秒可见。
+- **进度** `logs/<批次>/progress.json`（调度器每 5 秒写）：`status`、`pct`、`heartbeat`、`steps[]`（`id`、`desc`、`status` =
+  pending | running | done | skipped | failed | stopped | cancelled、`done`/`total`、`eta_s`、`after`、`child`、`log`、`error`）。
+  心跳超过 2 分钟视为失联，面板按「已中断」显示并提示。
+- **失败**：任一步失败 → 其余运行中的步骤被停止、未开始的取消、批次 `failed` 并记 `error`；systemd 单元结束，不留孤儿进程。
+- **约束**：`.claude/hooks/block_direct_launch.py` 拦截在 shell 里直接/后台启动实验脚本；面板检查
+  （`backend.v2.check`）对 2026-12-10 19:00 之后创建、却不是 `launched_by: "exp"` 的批次报错。

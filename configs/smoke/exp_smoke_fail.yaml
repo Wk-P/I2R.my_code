@@ -1,0 +1,23 @@
+kind: pipeline
+batch: smoke_exp
+label: exp 冒烟测试（失败路径）
+title: exp 统一入口冒烟测试：一步失败时其余步骤停止、批次标为失败
+desc: 验证失败处理：bad 步骤参数错误立即失败，同时运行的 long 步骤应被停止，after 它的步骤取消。
+problem: configs/v8/problem.yaml
+on_failure: stop_all
+steps:
+  - id: long
+    lane: a
+    run: script
+    with: {script: src/scripts/latency_ar_study.py, args: [--selftest]}
+    desc: 正在运行的长步骤（应被停止）
+  - id: bad
+    lane: b
+    run: script
+    with: {script: src/scripts/latency_ar_study.py, args: [--no-such-flag]}
+    desc: 参数错误、立即失败的步骤
+  - id: later
+    after: [long, bad]
+    run: script
+    with: {script: src/scripts/latency_ar_study.py, args: [--selftest]}
+    desc: 依赖前两步（应取消）

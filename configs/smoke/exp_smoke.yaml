@@ -1,0 +1,23 @@
+kind: pipeline
+batch: smoke_exp
+label: exp 冒烟测试
+title: exp 统一入口冒烟测试：已完成步骤跳过、脚本步骤、依赖、停止
+desc: 验证 bin/exp 与调度器：calib lt 端点已完整应跳过；自检脚本运行；依赖它的第二步随后运行。
+problem: configs/v8/problem.yaml
+on_failure: stop_all
+steps:
+  - id: ep_calib_lt
+    run: endpoints
+    with: {set: calib, scen: lt, workers: 4}
+    desc: calib lt 端点（已完整，应跳过）
+  - id: selftest
+    lane: a
+    run: script
+    with: {script: src/scripts/latency_ar_study.py, args: [--selftest]}
+    desc: 时延模型自检（手算例子 + 穷举对比 ILP）
+  - id: selftest2
+    after: [selftest, ep_calib_lt]
+    lane: a
+    run: script
+    with: {script: src/scripts/latency_ar_study.py, args: [--selftest]}
+    desc: 依赖上一步的第二次自检

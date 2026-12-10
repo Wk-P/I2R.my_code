@@ -158,7 +158,11 @@ class Manifest:
         title = old.get("title") or {"zh": a.space, "en": a.space}
         if a.title:
             title = {"zh": a.title, "en": a.title_en or a.title}
-        self.tb.start(old.get("purpose", "main"), __file__, version=old.get("version") or f"{VERSION}-{a.batch}",
+        exp_fields = {k: v for k, v in (("parent", a.parent), ("config_path", a.config), ("desc", a.desc),
+                                        ("launched_by", "exp" if os.environ.get("EXP_UNIT") else None),
+                                        ("unit", os.environ.get("EXP_UNIT"))) if v}
+        self.tb.start(old.get("purpose", "main"), __file__, **exp_fields,
+                      version=old.get("version") or f"{VERSION}-{a.batch}",
                       results_space=a.space, title=title, label=a.label or old.get("label") or a.space,
                       RL_algorithm=list(dict.fromkeys(split(x)[1].upper() for x in algos)),
                       strategies=list(dict.fromkeys(NAME[split(x)[0]] for x in algos)), seeds=seeds, scenarios=scens,
@@ -221,6 +225,9 @@ def main() -> None:
                     help="runs still going under a dead earlier driver (seed = first of --seeds): counted in --parallel, "
                          "their model recorded from the log when the process exits; also skipped as jobs")
     ap.add_argument("--batch", default=None, help="panel batch name (logs/<batch>/manifest.json); default the space")
+    ap.add_argument("--parent", default=None, help="batch that launched this one (exp pipeline); shown in the panel")
+    ap.add_argument("--config", default=None, help="config file this batch was launched from (configs/...yaml, by exp)")
+    ap.add_argument("--desc", default=None, help="descriptive string (zh) of this batch, from its config")
     ap.add_argument("--label", default=None, help="short panel label; kept from the manifest when omitted")
     ap.add_argument("--title", default=None, help="panel title (zh); kept from the manifest when omitted")
     ap.add_argument("--title-en", default=None)

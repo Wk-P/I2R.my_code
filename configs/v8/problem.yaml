@@ -1,0 +1,17 @@
+# v8 问题定义（paper_rl.latency 读取；PROBLEM_CONFIG 环境变量可指定别的文件）
+version: v8.0.0
+desc: >-
+  教授 2026-12-10 反馈：AR 沿用原定义；客户端到 ECU 用曼哈顿距离 |dx|+|dy|（20 km × 20 km 按网格理解）；
+  时延只看距离、与请求次数无关：每个 service 的所有 client 到其 ECU 的距离之和，按 client × service 取平均（km），
+  L = D / v；joint 目标 J = w_u·AR_norm + (1 − w_u)·(1 − L_norm)，逐实例归一化，每组权重单独训练。
+sim:
+  area_km: 20.0          # 正方形区域边长（km）
+  regions: 10            # client 区域数 U
+  v_km_per_s: 2.0e+5     # 光纤传播速度（km/s，约 2/3 c）：1 km = 5 us
+  seed_base: 1200000000  # 输入种子 = base + set_offset × 1e8 + 场景 × 1e7 + 实例号
+  set_offset: {test: 0, calib: 1, train: 2}
+sets:                    # 各实例集的规模（精确解按此判断是否求完）
+  test:  {size: 5000,  file: "data/testset_v6.0.4/{scen}.json", desc: 测试集}
+  calib: {size: 500,   file: "data/valset_v6.1.0/{scen}.json",  desc: 校准 / 验证集（自动选权重用）}
+  train: {size: 50000, file: "results/sup_diag/{scen}.json",    desc: RL 训练池}
+exact_dir: results/v8/exact   # AR-only / Latency-only 端点、各权重 Combined、weights_auto.json

@@ -9,7 +9,9 @@ __pycache__/
 
 # ── Editor / agent / local secrets ───────────────────────
 .vscode/
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
 CLAUDE.md
 .env.email
 deploy/.env

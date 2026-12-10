@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/block_direct_launch.py\"",
+            "timeout": 10,
+            "statusMessage": "检查是否绕过 bin/exp 启动实验"
+          }
+        ]
+      }
+    ]
+  }
+}

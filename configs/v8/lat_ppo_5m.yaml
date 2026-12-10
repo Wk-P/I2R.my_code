@@ -1,0 +1,18 @@
+kind: train
+batch: v8_lat_ppo_5m
+label: v8 latency-only · PPO 系 5M
+title: v8 latency-only（曼哈顿距离，时延只看距离）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1
+desc: 新时延定义下 latency-only 目标的初步效果：四种约束处理的 PPO，各场景 5M 步，先看效果再定正式步数。
+problem: configs/v8/problem.yaml
+driver:                      # src/scripts/latency_rl_runs.py 的参数（key 即 --key）
+  space: v8/lat_ppo_5m       # 结果目录 results/v8/lat_ppo_5m/
+  steps: 5000000
+  seeds: [1]
+  scen: [lt, eq, gt]         # 由流水线按场景分别启动时会被覆盖为单个场景
+  objectives: [lat]
+  algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 4
+  checkpoints: [2500000]
+  skip_done: true
+  variants:                  # 变体名 -> train.py 参数
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}

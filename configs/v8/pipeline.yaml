@@ -1,0 +1,60 @@
+kind: pipeline
+batch: v8_exact
+label: v8 精确解 + 流水线
+title: v8 精确解 + 流水线（曼哈顿距离，时延只看距离）：精确端点 → latency-only 训练；自动选权重 → 各权重 Combined → joint 多权重训练
+desc: >-
+  先求各实例集的 AR-only / Latency-only 精确解（ILP），作为 gap 的基准和 J 的归一化端点；calib 求完后在精确前沿上自动选 5 组权重；
+  某场景 test 端点求完即启动该场景的 latency-only 训练；训练池端点和该场景各权重的 test Combined 求完后启动 joint 多权重训练。
+problem: configs/v8/problem.yaml
+on_failure: stop_all         # 任何一步失败：停掉所有正在运行的步骤（含子进程），批次标为失败
+steps:
+  - id: "ep_calib_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    lane: solver_main        # 同一 lane 的步骤按顺序一个接一个运行
+    run: endpoints
+    with: {set: calib, scen: "{scen}", workers: 20}
+    desc: "求 calib {scen} 的 AR-only / Latency-only 精确解"
+  - id: "ep_test_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    lane: solver_main
+    run: endpoints
+    with: {set: test, scen: "{scen}", workers: 20}
+    desc: "求 test {scen} 的 AR-only / Latency-only 精确解"
+  - id: "ep_train_{scen}"
+    foreach: {scen: [lt, gt]}
+    lane: solver_main
+    run: endpoints
+    with: {set: train, scen: "{scen}", workers: 20}
+    desc: "求训练池 {scen} 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
+  - id: ep_train_eq
+    lane: solver_side
+    run: endpoints
+    with: {set: train, scen: eq, workers: 10}
+    desc: "求训练池 eq 的 AR-only / Latency-only 精确解（joint 奖励的归一化端点）"
+  - id: weights
+    after: [ep_calib_lt, ep_calib_eq, ep_calib_gt]
+    lane: weights
+    run: weights
+    with: {k: 5, step: 0.05, workers: 12}
+    desc: "在 calib 精确前沿上自动选 5 组权重 w_u（网格步长 0.05，逐个权重求 calib Combined）"
+  - id: "combined_test_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [weights, "ep_test_{scen}"]
+    lane: combined
+    run: combined
+    with: {set: test, scen: "{scen}", workers: 12}
+    desc: "求 test {scen} 在每个选定权重下的 Combined（max J）精确解"
+  - id: "lat_train_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [ep_calib_lt, ep_calib_eq, ep_calib_gt, "ep_test_{scen}"]
+    lane: lat_driver
+    run: train
+    with: {config: configs/v8/lat_ppo_5m.yaml, scen: "{scen}"}
+    desc: "latency-only 训练 + 评估（{scen}）"
+  - id: "joint_train_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [weights, "ep_train_{scen}", "combined_test_{scen}"]
+    lane: joint_driver
+    run: train
+    with: {config: configs/v8/joint_w_ppo_5m.yaml, scen: "{scen}"}
+    desc: "joint 多权重训练 + 评估（{scen}）"

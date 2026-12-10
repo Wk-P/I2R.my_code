@@ -67,7 +67,7 @@ def main():
     ap.add_argument("--step", type=float, default=0.05, help="grid step of w_u")
     ap.add_argument("--workers", type=int, default=20)
     a = ap.parse_args()
-    grid = [round(w, 4) for w in np.arange(a.step, 1.0 - a.step / 2, a.step)]
+    grid = [round(float(w), 4) for w in np.arange(a.step, 1.0 - a.step / 2, a.step)]   # plain floats: repr() goes to argv
     for w in grid:
         for scen in SCENS:
             subprocess.run([sys.executable, str(ROOT / "src/scripts/j_endpoints.py"), "--set", "calib", "--scen", scen,

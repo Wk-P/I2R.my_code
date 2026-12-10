@@ -1,0 +1,19 @@
+kind: train
+batch: v8_joint_w_ppo_5m
+label: v8 joint 权重 · PPO 5M
+title: v8 joint 多组权重（曼哈顿距离，时延只看距离）：PPO，big_batch（2048 / 1024，lr 3e-4），5M 环境步，seed 1；w_u 按精确前沿自动选取
+desc: 联合目标 J = w_u·AR_norm + (1 − w_u)·(1 − L_norm)，每组权重单独训练一个 PPO，比较 AR 与时延的取舍；权重由 weights 步骤在 calib 精确前沿上自动选 5 组。
+problem: configs/v8/problem.yaml
+driver:
+  space: v8/joint_w_ppo_5m
+  steps: 5000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [joint]
+  algos: [ppo]
+  parallel: 5
+  checkpoints: [2500000]
+  skip_done: true
+  variants_per_weight:       # 每个自动选出的权重 w 一个变体：名字 w<w>，参数 j_w_ar = w
+    name: "w{w}"
+    args: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}

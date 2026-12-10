@@ -25,9 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src" / "scripts"))
 
-FILES = {"train": "results/sup_diag/{scen}.json", "test": "data/testset_v6.0.4/{scen}.json",
-         "calib": "data/valset_v6.1.0/{scen}.json"}
 from paper_rl import latency as _LAT  # noqa: E402
+FILES = {k: v["file"] for k, v in _LAT.SETS.items()}     # configs/<series>/problem.yaml
 OUT = _LAT.ENDPOINT_DIR   # results/v8/exact
 
 
