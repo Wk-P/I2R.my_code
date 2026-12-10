@@ -1,0 +1,21 @@
+kind: train
+batch: v81_joint_w_20m
+label: v8.1 joint 权重 · 四种 PPO 20M
+title: v8.1 joint 多组权重（J = w·AR + (1 − w)·(1 − D/40 km)）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），20M 环境步，seed 1
+desc: >-
+  5M 时约束 PPO 的完成率和偏 AR 权重的 J gap 还在上升，把四种 PPO 都加到 20M 步，看完成率和 J gap 是否随训练继续改善。
+  设置与 5M 批次（v81_joint_w_ppo_5m、v81_joint_w_cons_5m）相同，只改步数；学习率为常数，5M / 10M / 15M 的 checkpoint 都在 test 上评估。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/joint_w_20m
+  steps: 20000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [joint]
+  algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 2                # 流水线里三个场景各一条通道同时跑：共 6 个并行
+  checkpoints: [5000000, 10000000, 15000000]
+  skip_done: true
+  variants_per_weight:
+    name: "w{w}"
+    args: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}
