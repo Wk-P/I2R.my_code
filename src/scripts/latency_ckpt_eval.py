@@ -12,11 +12,12 @@ solutions, J = 0.5 AR_norm + 0.5 (1 - L_norm); latency = propagation only (L = D
 Per step:
   completion = completed instances / n                (all instances; no violation, no EXIT)
   gap        = mean over COMPLETED instances of the per-instance primary gap, against the exact solution of the run's
-               objective: ar (AR* - AR) / AR*, lat (L - L*) / L*, joint J* - J (normalised points, J* = Combined)
+               objective: ar (AR* - AR) / AR*, lat (L - L*) / L*, joint (J* - J) / J* (relative, J* = Combined; 2026-12-10)
                + gap_median, gap_p90
   pass_rate  = instances completed with gap <= 5% / n (ALL instances: a failure never passes)
   ar_gap / lat_gap (joint: vs the instance's AR-only / Latency-only solution), ar_gap_best / lat_gap_best (vs the
-  endpoints, every objective), j / exact_j / j_gap / j_gap_rel (auxiliary, per instance), n_degenerate.
+  endpoints, every objective), j / exact_j / j_gap (points) / j_gap_rel (= gap for joint), n_degenerate.
+  gap_kind: "rel" -- every primary gap relative (records without it: joint gap / pass_rate in J points).
 A file written under an older J spec is renamed <name>.jspec<k>.json and every step is evaluated again.
 """
 from __future__ import annotations
@@ -41,7 +42,7 @@ OUT = "ckpt_eval.json" if SPLIT == "val" else f"ckpt_eval_{SPLIT}.json"
 
 
 LAT_J_SPEC = 2          # 2: per-instance endpoints, J = 0.5 AR_norm + 0.5 (1 - L_norm) (2026-12-09); 1 = scenario scales
-TARGET = 0.05           # pass: primary gap <= 5% (ar / lat relative, joint J* - J in normalised points)
+TARGET = 0.05           # pass: primary gap <= 5%, relative for every objective (joint (J* - J) / J*, 2026-12-10)
 
 
 def model_files(rdir: Path, exp_id: str, total_steps: int) -> list[tuple[int, Path]]:
@@ -104,21 +105,21 @@ def eval_one(job: dict) -> dict:
     q = lambda x, p: round(float(np.percentile(x, p)), 6) if len(x) else None
     ar, d, ar_ar, d_ar, ar_lat, d_lat, j, jx, xar, xd, dg = a.T if len(a) else [np.zeros(0)] * 11
     # primary gap per instance (completed instances), each against the exact solution of the run's objective:
-    #   ar: (AR* - AR) / AR*   lat: (L - L*) / L*   joint: J* - J (normalised points; J* = Combined, per-instance J)
-    g = (xar - ar) / xar if obj == "ar" else (d - xd) / xd if obj == "lat" else jx - j
+    #   ar: (AR* - AR) / AR*   lat: (L - L*) / L*   joint: (J* - J) / J* (relative; J* = Combined, per-instance J)
+    g = (xar - ar) / xar if obj == "ar" else (d - xd) / xd if obj == "lat" else (jx - j) / jx
     rec = {"step": job["step"], "file": path.name, "sig": job["sig"], "j_spec": LAT_J_SPEC, "n": n,
            "n_completed": len(a), "completion": round(len(a) / n, 6), "viol": round(viol / n, 6),
            "cap_viol": round(cap / n, 6), "priv_viol": round(priv / n, 6), "exit": round(exits / n, 6),
            # primary: conditional gap on completed instances, and the pass rate over ALL instances
            "gap": mean(g), "gap_median": q(g, 50), "gap_p90": q(g, 90),
-           "pass_rate": round(float((g <= TARGET).sum()) / n, 6), "target": TARGET,
+           "pass_rate": round(float((g <= TARGET).sum()) / n, 6), "target": TARGET, "gap_kind": "rel",
            "ar": mean(ar), "d_km": mean(d), "exact_ar": mean(xar), "exact_d_km": mean(xd),
            "ar_gap": mean((xar - ar) / xar) if obj != "joint" else mean((ar_ar - ar) / ar_ar),
            "lat_gap": mean((d - xd) / xd) if obj != "joint" else mean((d - d_lat) / d_lat),
            "ar_gap_best": mean((ar_ar - ar) / ar_ar), "lat_gap_best": mean((d - d_lat) / d_lat),
            "j": mean(j), "exact_j": mean(jx) if obj == "joint" else None,
            "j_gap": mean(jx - j) if obj == "joint" else None,
-           "j_gap_rel": mean((jx - j) / jx) if obj == "joint" else None,       # auxiliary, per instance
+           "j_gap_rel": mean((jx - j) / jx) if obj == "joint" else None,       # per instance; = gap for joint
            "n_degenerate": int(dg.sum()),
            "lam": job.get("lam"), "eval_seconds": round(time.time() - t0, 1)}
     return {"rdir": job["rdir"], "rec": rec}

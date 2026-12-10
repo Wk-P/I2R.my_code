@@ -170,7 +170,7 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 | `test_eval.json` | `latency_test_sample.py` 的 `store()`（训练结束后对 run 补测试评估；`DIR@ckpt_<步数>` 评估检查点） | `{"schema": 1, "set": "testset_v6.0.4", "n": 1000, "objective", "scenario", "evals": {"final" \| "<步数>": {"completion", "ar_gap", "lat_gap", "j_gap", "ar_gap_best", "lat_gap_best", "ar_gap_le5", "model", "seconds", "evaluated_at"}}}`；测试集、贪心单次解码，gap 相对**同一目标**的精确解（joint 相对 Combined）。`best_of` 只是诊断，不作为结果 |
 | `results.json` | train.py，结束时 | 最终指标；有它才算 `done` |
 
-**结果的口径**：一个 run 的正式结果是 `test_eval.json` 里该目标的主指标——ar → `ar_gap`，lat → `lat_gap`，joint → `ar_gap` 与 `lat_gap`（相对 Combined 精确解），各自目标 ≤ 5%。看板结果表的大字显示它（有 `final` 用 `final`，否则用最后评估的检查点并标「@步数」）；没有 `test_eval.json` 的 run 才退回 `results.json` 的 AR 相对 gap。`ckpt_eval.json`（验证集）只用于训练过程中的曲线和选模型。
+**结果的口径**：一个 run 的正式结果是 `test_eval.json` 里该目标的主指标——ar → `ar_gap`，lat → `lat_gap`，joint → J 相对 gap `j_gap_rel` = (J* − J) / J*（逐实例，J* = Combined 精确解，2026-12-10 定）；目标为三场景平均 ≤ 5%。`latency_ckpt_eval.py` 的 `ckpt_eval*.json` 里 joint 的 `gap` / `pass_rate` 自带 `"gap_kind": "rel"` 时按相对 gap 计；没有该字段的旧记录，joint 的 `gap` / `pass_rate` 是 J 点数（J* − J ≤ 0.05），看板对它们只显示 `j_gap_rel`，通过率标「旧口径」。看板结果表的大字显示它（有 `final` 用 `final`，否则用最后评估的检查点并标「@步数」）；没有 `test_eval.json` 的 run 才退回 `results.json` 的 AR 相对 gap。`ckpt_eval.json`（验证集）只用于训练过程中的曲线和选模型。
 
 看板对**任何状态**的 run 都读 `ckpt_eval.json` 的最后一步（运行中、被剪枝、中断的 run 也显示「@步数」的中间评估）。tune 的 trial 另外把 `score`、`score_step`、`completion`、`hit_step`、`hit_s`、`pruned_at`、`train_s` 和超参写进 manifest 里该 run 的 `params`。
 
