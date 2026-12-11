@@ -1,9 +1,10 @@
 kind: pipeline
 batch: v81_20m
-label: v8.1 joint 四种 PPO 20M
-title: v8.1 joint 20M：等 v81_next（5M 约束 PPO + AR-only 重跑）结束 → 四种 PPO × 5 组权重 × 3 个场景，20M 步
+label: v8.1 AR-only + joint 四种 PPO 20M
+title: v8.1 20M：AR-only 四种 PPO（12 个 run）→ joint 四种 PPO × 5 组权重 × 3 个场景（60 个 run），20M 步
 desc: >-
-  先等 v81_next 跑完，不与它抢 GPU；之后一个 driver 跑三个场景共 60 个 run（四种 PPO × 5 组权重 × 3 场景，6 个并行，
+  先等 v81_next 跑完，不与它抢 GPU；先跑 AR-only 20M（5M 时四种 PPO 都没到 5%，约 4.5 小时），
+  再由一个 driver 跑三个场景共 60 个 run（四种 PPO × 5 组权重 × 3 场景，6 个并行，
   按 算法 → 场景 → 权重 排队，无约束 PPO 三个场景最先出结果），5M / 10M / 15M / 20M 都在 test 上评估。
   （第一次启动时三个场景各开一个 driver 写同一批次，manifest 写入冲突失败；现在一个批次只允许一个 driver。）
 problem: configs/v8.1/problem.yaml
@@ -14,6 +15,12 @@ steps:
     run: script
     with: {script: src/ops/wait_batch.py, args: [--batch, v81_next, --poll, 120]}
     desc: "等 v81_next（5M 约束 PPO 的 joint + AR-only 重跑）结束"
+  - id: ar_20m
+    after: [wait_v81_next]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/ar_ppo_20m.yaml}
+    desc: "AR-only 四种 PPO，20M 步（lt / eq / gt，一个 driver，6 个并行）"
   - id: joint_20m
     after: [wait_v81_next]
     lane: gpu
