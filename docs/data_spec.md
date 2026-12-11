@@ -136,7 +136,10 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 "merge": [{"batch": "latency_joint_25m", "objectives": ["joint"], "note": "...", "at": "2026-12-10 13:10:00"}]
 ```
 
-- 写入：`batch_manifest.merge_into(<原批次>, <来源批次>, [目标...], note)`（会校验：来源批次存在、不是自身）。
+- 可选 `algos`（run 目录名，如 `["mask_ppo"]`）：只替换这些算法在这些目标上的 run，其他算法照旧用原批次的。
+  例：`"merge": [{"batch": "v81_ar_mask_plain_20m", "objectives": ["ar"], "algos": ["mask_ppo"], ...}]`——主表的 Masking PPO
+  用普通 MaskablePPO，原批次的 branch-k Masking PPO 标为「已替换」。
+- 写入：`batch_manifest.merge_into(<原批次>, <来源批次>, [目标...], note, algos=[...])`（会校验：来源批次存在、不是自身、algos 非空）。
 - 看板：原批次的结果表 / 矩阵 / 结果页中，这些目标的格子显示来源批次的 run（run 链接指向来源批次的结果目录）；原批次自己这些目标的 run 标为「已替换」，只出现在「全部 run」里作历史记录。
 - 原批次的**训练**段仍只统计它自己的 run；来源批次照常单独显示。
 

@@ -1,0 +1,23 @@
+kind: ops
+batch: merge_mask_plain
+label: 主表 Masking PPO 换普通版
+title: 主表合并：v8.1 AR-only 主表的 Masking PPO 取普通 MaskablePPO 批次的 run
+desc: >-
+  主表的 Masking PPO 用普通 MaskablePPO（v7 里 AR 最好的方法）；v81_ar_ppo_5m / v81_ar_ppo_20m 里的 Masking PPO 是 branch-k 4
+  （按环境步计预算，训练样本约 1/5），在面板上标为「已替换」，只在「全部 run」里保留。只替换 Masking PPO 的 AR-only run，
+  其他三种 PPO 不变；不复制、不删除任何文件。joint 20M 重启后本身就是普通版，不需要合并。
+steps:
+  - id: ar_5m
+    run: script
+    with:
+      script: src/ops/merge_batch.py
+      args: [--into, v81_ar_ppo_5m, --from, v81_ar_mask_plain_5m, --objectives, ar, --algos, mask_ppo,
+             --note, "主表 Masking PPO = 普通 MaskablePPO；branch-k 4 版只作补充"]
+    desc: "v81_ar_ppo_5m 的 Masking PPO（AR-only）取 v81_ar_mask_plain_5m（普通版，已完成 test 评估）"
+  - id: ar_20m
+    run: script
+    with:
+      script: src/ops/merge_batch.py
+      args: [--into, v81_ar_ppo_20m, --from, v81_ar_mask_plain_20m, --objectives, ar, --algos, mask_ppo,
+             --note, "主表 Masking PPO = 普通 MaskablePPO；branch-k 4 版只作补充"]
+    desc: "v81_ar_ppo_20m 的 Masking PPO（AR-only）取 v81_ar_mask_plain_20m（普通版，训练中，格子随训练和评估更新）"

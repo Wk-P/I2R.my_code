@@ -95,14 +95,17 @@ def eval_stage(batch: str, stage: str, **fields) -> Path:
     return p
 
 
-def merge_into(batch: str, source: str, objectives: list[str], note: str | None = None) -> Path:
+def merge_into(batch: str, source: str, objectives: list[str], note: str | None = None,
+               algos: list[str] | None = None) -> Path:
     """Declare that `batch`'s main table takes `objectives` from batch `source` (docs/data_spec.md §2.2): the panel
     shows source's runs of those objectives in batch's results / matrix, and batch's own runs of them as superseded.
+    algos (run dir names, e.g. ["mask_ppo"]) limits the merge to those algorithms; None = every algorithm.
     Nothing is copied or deleted. Replaces an earlier declaration for the same source; validated before writing."""
     p = LOGS / batch / "manifest.json"
     man = json.loads(p.read_text(encoding="utf-8"))
     merge = [m for m in man.get("merge") or [] if m.get("batch") != source]
-    merge.append({"batch": source, "objectives": list(objectives), "note": note, "at": _now()})
+    merge.append({"batch": source, "objectives": list(objectives), **({"algos": list(algos)} if algos else {}),
+                  "note": note, "at": _now()})
     bad = validate({**man, "merge": merge})
     if bad:
         raise ValueError(f"logs/{batch}/manifest.json breaks docs/data_spec.md: " + "; ".join(bad))
@@ -170,6 +173,8 @@ def validate(man: dict) -> list[str]:
             bad.append("merge entry names the batch itself")
         elif not (LOGS / m["batch"] / "manifest.json").is_file():
             bad.append(f"merge entry: no batch {m['batch']}")
+        elif "algos" in m and not (isinstance(m["algos"], list) and m["algos"] and all(isinstance(x, str) for x in m["algos"])):
+            bad.append(f"merge entry {m!r}: algos must be a non-empty list of algorithm names")
     for s in man.get("evaluation") or []:
         if not isinstance(s, dict) or not s.get("stage") or not s.get("set"):
             bad.append(f"evaluation entry {s!r}: needs stage and set")
