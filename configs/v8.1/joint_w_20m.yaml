@@ -5,6 +5,8 @@ title: v8.1 joint 多组权重（J = w·AR + (1 − w)·(1 − D/40 km)）：PPO
 desc: >-
   5M 时约束 PPO 的完成率和偏 AR 权重的 J gap 还在上升，把四种 PPO 都加到 20M 步，看完成率和 J gap 是否随训练继续改善。
   设置与 5M 批次（v81_joint_w_ppo_5m、v81_joint_w_cons_5m）相同，只改步数；学习率为常数，5M / 10M / 15M 的 checkpoint 都在 test 上评估。
+  Masking PPO 是普通 MaskablePPO（主表口径；5M 批次里的是 branch-k 4，只作补充）。12-11 16:30 起用普通版重启，
+  之前那次启动时 Masking PPO 还在排队、未开始，重启前无约束 PPO 已跑约 1 小时，从头重跑。
 problem: configs/v8.1/problem.yaml
 driver:
   space: v8.1/joint_w_20m

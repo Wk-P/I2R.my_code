@@ -67,7 +67,7 @@ def main():
                    "params": {"objective": obj, "variant": v, "train_args": extra, "resume": str(model.relative_to(ROOT))}}
             tb.put_run(run)
             # a resumed --branch-k run counts samples (train.py: --budget env cannot resume / anneal)
-            aa = ["samples" if x == "env" else x for x in algo_args(algo)]
+            aa = ["samples" if x == "env" else x for x in algo_args(algo, branch=True)]
             cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *aa, *[x.format(scen=scen) for x in BASE],
                    "--objective", obj, "--steps", str(a.steps), "--seed", "1", "--device", "cuda",
                    "--resume", str(model), "--checkpoints", a.checkpoints, *extra]

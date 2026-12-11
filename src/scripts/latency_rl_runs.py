@@ -61,8 +61,9 @@ VERSION = LAT.PROBLEM_VERSION.removeprefix("v")      # 8.0.0: the problem versio
 # sweep, DQN / DDQN epsilon 1.0 -> 0 over a fixed 2M steps, PPO 6 epochs per update, EXIT only with Masking.
 LAMBDA_MAX = {"ppo": "2", "dqn": "1", "ddqn": "5"}
 EPS_STEPS = "2000000"
-# Mask PPO trains with same-state branching (paper_rl/branch_ppo.py, K = 4) unless --no-branch; --steps then counts
-# environment steps, branch rollouts included (train.py --budget env), the same budget as every other algorithm.
+# Mask PPO is plain MaskablePPO (every environment step is one training sample), the method of the earlier good results
+# and of the main table. --branch trains same-state branching instead (paper_rl/branch_ppo.py, K = 4; supplementary only):
+# --steps then counts environment steps, branch rollouts included (train.py --budget env), ~1/5 of the training samples.
 BRANCH_K = "4"
 NAME = {"none": "unconstrained", "mask": "maskable", "lagrange": "lagrangian", "repair": "repair"}
 
@@ -73,7 +74,7 @@ def split(algo: str) -> tuple[str, str]:
     return mech or "none", learner
 
 
-def algo_args(algo: str, branch: bool = True) -> list[str]:
+def algo_args(algo: str, branch: bool = False) -> list[str]:
     mech, learner = split(algo)
     x = ["--algo", algo]
     if mech == "mask":
@@ -147,7 +148,7 @@ class Manifest:
                   "lambda_max": {split(x)[1].upper(): float(LAMBDA_MAX[split(x)[1]]) for x in algos if split(x)[0] == "lagrange"},
                   "full_episode": True, "exit_action": "maskable",
                   "train_pool": "results/sup_diag/{scen}.json", "parallel": a.parallel, "device": a.device, "mps": mps,
-                  "mask_ppo_branch_k": 0 if a.no_branch else int(BRANCH_K), "budget": "env_steps",
+                  "mask_ppo_branch_k": int(BRANCH_K) if a.branch and not a.no_branch else 0, "budget": "env_steps",
                   "problem": LAT.PROBLEM_VERSION}   # v8: Manhattan distance, latency independent of requests
         if a.checkpoints:
             params["checkpoints"] = [int(x) for x in a.checkpoints.split(",")]
@@ -216,7 +217,9 @@ def main() -> None:
                     help='hyperparameter variants, e.g. {"base": [], "lr_half": ["--lr", "1.5e-4"]}: every job runs once '
                          'per variant with these train.py arguments appended (they override algo_args); not with --resume-from')
     ap.add_argument("--no-mps", action="store_true", help="do not use CUDA MPS")
-    ap.add_argument("--no-branch", action="store_true", help="Mask PPO without --branch-k (the plain PPO rollout of earlier batches)")
+    ap.add_argument("--branch", action="store_true",
+                    help="Mask PPO with same-state branching (--branch-k 4 --budget env); supplementary, not the main table")
+    ap.add_argument("--no-branch", action="store_true", help="plain Mask PPO; the default now, kept for older configs")
     ap.add_argument("--skip-done", action="store_true",
                     help="skip jobs whose final model is already in results/<space>/runs_seed<s>.json (relaunch after a crash)")
     ap.add_argument("--exclude", default="", metavar="ALGO:SCEN:OBJ,...",
@@ -310,7 +313,7 @@ def main() -> None:
             exp_id = plan[job]
             log = logname(algo, seed, scen, obj, v)
             mech, learner = split(algo)
-            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo, not a.no_branch), *[x.format(scen=scen) for x in BASE],
+            cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *algo_args(algo, a.branch and not a.no_branch), *[x.format(scen=scen) for x in BASE],
                    "--objective", obj,
                    "--steps", str(a.steps), "--seed", str(seed), "--device", a.device, *variants[v]]
             if a.checkpoints:

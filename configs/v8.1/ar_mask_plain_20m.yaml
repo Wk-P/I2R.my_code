@@ -1,0 +1,21 @@
+kind: train
+batch: v81_ar_mask_plain_20m
+label: v8.1 AR-only · 普通 Masking PPO 20M（主表）
+title: v8.1 AR-only：普通 Masking PPO（MaskablePPO，不分支），big_batch（2048 / 1024，lr 3e-4），20M 步，seed 1
+desc: >-
+  主表的 Masking PPO 换回普通 MaskablePPO（之前 v7 15M 矩阵里 AR 最好的方法，每个环境步就是一个训练样本）。
+  v81_ar_ppo_20m 里的 Masking PPO 是 branch-k 4（按环境步计预算，实际训练样本只有约 1/5），只作补充分析。
+  设置与 v81_ar_ppo_20m 相同，只换 Masking PPO 的训练方式；5M / 10M / 15M / 20M 都在 test 上评估。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/ar_mask_plain_20m
+  steps: 20000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [ar]
+  algos: [mask_ppo]
+  parallel: 3
+  checkpoints: [5000000, 10000000, 15000000]
+  skip_done: true
+  variants:
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}

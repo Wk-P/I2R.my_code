@@ -1,0 +1,27 @@
+kind: pipeline
+batch: v81_20m_plain
+label: v8.1 20M（主表 Masking PPO = 普通版）
+title: v8.1 20M：joint 四种 PPO × 5 组权重 × 3 场景（Masking PPO 用普通版）+ 普通 Masking PPO AR-only 20M
+desc: >-
+  主表的 Masking PPO 换回普通 MaskablePPO（v7 里 AR 最好的方法），branch-k 只作补充。
+  取代 v81_20m 里的 joint_20m（它的 Masking PPO 会是 branch-k，已停）：joint 20M 用普通 Masking PPO 从头重跑（一个 driver，6 个并行）；
+  普通 Masking PPO 的 AR-only 20M（3 个 run）等 5M 对照（v81_ar_mask_plain_5m）的 test 评估结束后，在另一条通道上并行跑。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: joint_20m
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/joint_w_20m.yaml}
+    desc: "四种 PPO 的 joint，5 组权重，20M 步，Masking PPO 为普通版（lt / eq / gt，一个 driver，6 个并行）"
+  - id: wait_mask_plain_5m
+    lane: wait
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_ar_mask_plain_5m, --eval, test, --poll, 120]}
+    desc: "等普通 Masking PPO 5M 对照的 test 评估结束，空出 3 个 GPU 位置"
+  - id: ar_mask_plain_20m
+    after: [wait_mask_plain_5m]
+    lane: gpu_ar
+    run: train
+    with: {config: configs/v8.1/ar_mask_plain_20m.yaml}
+    desc: "普通 Masking PPO，AR-only，lt / eq / gt，20M 步（3 个 run）"

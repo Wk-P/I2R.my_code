@@ -17,7 +17,7 @@ run = {"key": "ppo_maskable_lat_k8", "role": "main", "group": f"{scen}_{obj}", "
        "strategy": "Masking", "seed": 1, "scenario": scen, "dir": "mask_ppo", "exp_id": eid, "status": "queued",
        "params": {"objective": obj, "branch_k": 8}}
 tb.put_run(run)
-aa = algo_args("mask_ppo"); aa[aa.index("--branch-k") + 1] = "8"
+aa = algo_args("mask_ppo", branch=True); aa[aa.index("--branch-k") + 1] = "8"
 cmd = [PY, "-m", "paper_rl.train", "--scen", scen, *aa, *[x.format(scen=scen) for x in BASE], "--objective", obj,
        "--steps", "25000000", "--seed", "1", "--device", "cuda", "--checkpoints", "5000000,10000000,15000000,20000000"]
 env = dict(os.environ, RESULTS_SPACE=B, NOTIFY_EMAIL_TO="", PYTHONUNBUFFERED="1", PAPER_VERSION=VERSION, RUN_BATCH=B,
