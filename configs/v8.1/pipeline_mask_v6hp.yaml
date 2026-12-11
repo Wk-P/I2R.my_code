@@ -1,0 +1,21 @@
+kind: pipeline
+batch: v81_mask_v6hp
+label: v8.1 普通 Masking PPO · v6 超参复现 4.38%
+title: v8.1：等普通 Masking PPO（big_batch）AR-only 20M 跑完，再用 v6 超参跑普通 Masking PPO AR-only 20M，种子 1–3（9 个 run）
+desc: >-
+  不停任何正在跑的批次：等 v81_ar_mask_plain_20m（big_batch 超参，作超参对照保留）训练和 test 评估结束、空出 3 个 GPU 位置，
+  再按 v6.0.5 PPO-M 的超参跑普通 Masking PPO，复现历史上的 4.38%。与 joint 20M 并行，3 个并行，种子 1 的三个场景先出结果。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: wait_mask_plain_20m
+    lane: wait
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_ar_mask_plain_20m, --eval, test, --poll, 120]}
+    desc: "等 v81_ar_mask_plain_20m（big_batch）的 test 评估结束（约 3 小时训练 + 评估）"
+  - id: ar_mask_v6hp_20m
+    after: [wait_mask_plain_20m]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/ar_mask_v6hp_20m.yaml}
+    desc: "普通 Masking PPO，v6 超参，AR-only，lt / eq / gt × 种子 1–3，20M 步（9 个 run，3 个并行）"
