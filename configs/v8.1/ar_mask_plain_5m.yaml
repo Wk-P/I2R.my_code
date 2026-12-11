@@ -1,0 +1,23 @@
+kind: train
+batch: v81_ar_mask_plain_5m
+label: v8.1 AR-only · 普通 Masking PPO 5M
+title: v8.1 AR-only：普通 Masking PPO（不分支），big_batch（2048 / 1024，lr 3e-4），5M 步，seed 1
+desc: >-
+  对照：v81_ar_ppo_5m 里的 Masking PPO 是 branch-k 4（同状态分支 + 留一法优势），按环境步计预算，
+  5M 环境步只得到约 1.0M 训练样本（其他三种 PPO 是 5M），AR gap 14.5% 对无约束 7.7%。
+  这里用普通 MaskablePPO（--no-branch，每个环境步就是一个训练样本），其余设置与 v81_ar_ppo_5m 相同，
+  看 Masking 本身和无约束 PPO 的差距。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/ar_mask_plain_5m
+  steps: 5000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [ar]
+  algos: [mask_ppo]
+  no_branch: true
+  parallel: 3
+  checkpoints: [2500000]
+  skip_done: true
+  variants:
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}

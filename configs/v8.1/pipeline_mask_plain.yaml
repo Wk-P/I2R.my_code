@@ -1,0 +1,21 @@
+kind: pipeline
+batch: v81_mask_plain
+label: v8.1 普通 Masking PPO 对照（AR-only 5M）
+title: v8.1：等 AR-only 20M 跑完，再跑普通 Masking PPO（不分支）AR-only 5M，3 个 run
+desc: >-
+  等 v81_ar_ppo_20m（训练 + test 评估）结束再开始，避免和它抢 GPU；与随后开始的 joint 20M 并行，
+  只有 3 个 run，约 40 分钟。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: wait_v81_ar_ppo_20m
+    lane: wait
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_ar_ppo_20m, --eval, test, --poll, 120]}
+    desc: "等 v81_ar_ppo_20m 的 test 评估结束（AR-only 20M 训练完才开始评估）"
+  - id: ar_mask_plain_5m
+    after: [wait_v81_ar_ppo_20m]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/ar_mask_plain_5m.yaml}
+    desc: "普通 Masking PPO（--no-branch），AR-only，lt / eq / gt，5M 步"

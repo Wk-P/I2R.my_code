@@ -2,6 +2,8 @@
 """Wait until another exp batch has finished (logs/<batch>/progress.json status), so a pipeline can queue behind it.
 
     exp script step: wait_batch.py --batch v81_joint [--poll 60]
+                     wait_batch.py --batch v81_ar_ppo_20m --eval test   # a train step of another pipeline (no
+                     progress.json of its own): wait for its evaluation stage logs/<batch>/eval/<split>.json
 
 Exit 0 when the batch is finished; exit 1 if it failed or was stopped (the waiting pipeline then fails too).
 """
@@ -20,8 +22,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--batch", required=True)
     ap.add_argument("--poll", type=float, default=60.0)
+    ap.add_argument("--eval", default=None, help="wait for this evaluation stage (eval/<split>.json) instead of progress.json")
     a = ap.parse_args()
-    p = ROOT / "logs" / a.batch / "progress.json"
+    p = ROOT / "logs" / a.batch / ("progress.json" if a.eval is None else f"eval/{a.eval}.json")
     last = None
     while True:
         try:
