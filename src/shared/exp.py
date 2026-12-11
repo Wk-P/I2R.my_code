@@ -137,6 +137,17 @@ def validate(c: dict) -> list[str]:
     return bad
 
 
+def pick_weights(vpw: dict, weights: list[float]) -> list[float]:
+    """variants_per_weight.only: train just these of the chosen weights (e.g. the main-line weight)."""
+    only = vpw.get("only")
+    if only is None:
+        return weights
+    missing = [w for w in only if not any(abs(w - c) < 1e-9 for c in weights)]
+    if missing:
+        raise RuntimeError(f"variants_per_weight.only {missing} not among the chosen weights {weights}")
+    return [w for w in weights if any(abs(w - o) < 1e-9 for o in only)]
+
+
 def driver_args(t: dict, scen: str | None, parent: str | None, weights: list[float] | None) -> list[str]:
     """argv of latency_rl_runs.py for a train config (key -> --key; lists comma-joined; true -> flag)."""
     d = dict(t["driver"])
@@ -146,6 +157,7 @@ def driver_args(t: dict, scen: str | None, parent: str | None, weights: list[flo
     if vpw is not None:
         if not weights:
             raise RuntimeError(f"{t['_path']}: variants_per_weight needs the chosen weights (weights step)")
+        weights = pick_weights(vpw, weights)
         d["variants"] = {vpw["name"].format(w=f"{w:g}"): {**vpw.get("args", {}), "j_w_ar": w} for w in weights}
     argv = []
     for k, v in d.items():
@@ -249,7 +261,7 @@ class Scheduler:
         elif s.kind == "train":
             t = load(w["config"])
             d = t["driver"]
-            nvar = len(self.prob.weights() or []) if "variants_per_weight" in d else max(len(d.get("variants") or {}), 1)
+            nvar = len(pick_weights(d["variants_per_weight"], self.prob.weights() or [])) if "variants_per_weight" in d else max(len(d.get("variants") or {}), 1)
             s.total = len(d["algos"]) * len(d["objectives"]) * len(d.get("seeds") or [1]) * nvar or None   # None: weights unknown yet
             m = BM_read(t["batch"])
             runs = [r for r in (m.get("runs") or []) if r.get("scenario") == w.get("scen")]

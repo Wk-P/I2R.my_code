@@ -1,0 +1,27 @@
+kind: pipeline
+batch: v81_main
+label: v8.1 主线：latency-only + joint J（w 0.3），20M
+title: 主线正式训练：latency-only 和 joint J（w_ar = 0.3）同时跑，四种 PPO × seed 1 × LT / EQ / GT，20M；之后才补其余权重（支线）
+desc: >-
+  正式训练优先（docs/mainline.md）。停掉 v6 超参复现（支线）和多权重 joint（v81_20m_plain），GPU 全给主线：
+  latency-only 12 个 run（6 并行）和 joint J w0.3 剩下的 10 个 run（5 并行）同时跑。两项都结束后，
+  再在同一批次里补其余 4 组权重（支线，只作取舍曲线）。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: lat_20m
+    lane: gpu_lat
+    run: train
+    with: {config: configs/v8.1/lat_ppo_20m.yaml}
+    desc: "主线 latency-only，四种 PPO × lt / eq / gt，20M（12 个 run，6 并行）"
+  - id: joint_main_20m
+    lane: gpu_joint
+    run: train
+    with: {config: configs/v8.1/joint_main_20m.yaml}
+    desc: "主线 joint J，w_ar = 0.3，四种 PPO × lt / eq / gt，20M（已完成的 2 个保留，剩 10 个，5 并行）"
+  - id: joint_rest_20m
+    after: [lat_20m, joint_main_20m]
+    lane: gpu_joint
+    run: train
+    with: {config: configs/v8.1/joint_w_20m.yaml}
+    desc: "支线：其余 4 组权重的 joint 20M（取舍曲线），主线结束后再跑"

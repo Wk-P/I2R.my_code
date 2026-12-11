@@ -25,8 +25,8 @@
 | 项 | 批次 | 状态 |
 |---|---|---|
 | AR-only | v81_ar_ppo_20m（Masking PPO 由 v81_ar_mask_plain_20m 合并） | 完成 |
-| Latency-only | v81_lat_ppo_20m（流水线 v81_lat_main） | 排队：等 v6 超参复现结束 |
-| Joint J | 选定权重后，取 v81_joint_w_20m 里该权重的 12 个 run（设置与主线相同，不用重跑） | 等选权重 |
+| Latency-only | v81_lat_ppo_20m（流水线 v81_main） | 待启动，6 并行 |
+| Joint J | w_ar = 0.3（5M 选权重测试定：calib 前沿弧长中点）；v81_joint_w_20m 里 w0.3 的 12 个 run（流水线 v81_main） | 待启动，5 并行 |
 
 ## 支线（不进主表）
 

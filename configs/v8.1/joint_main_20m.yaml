@@ -1,0 +1,23 @@
+kind: train
+batch: v81_joint_w_20m
+label: v8.1 主线 joint J（w_ar = 0.3）· 四种 PPO 20M
+title: 主线 joint J，w_ar = 0.3（J = w·AR + (1 − w)·(1 − D/40 km)）：PPO / Masking / Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），20M 环境步，seed 1
+desc: >-
+  主线第 3 项（docs/mainline.md）：joint J 只用一组权重 w_ar = 0.3，4 种策略 × seed 1 × LT / EQ / GT，20M 步。
+  权重由 5M 选权重测试定：0.3 是 calib 前沿按弧长等距 5 点的中点（AR 与时延折中），5M 时四种 PPO 均值 3.5%–5.8%。
+  与 v81_joint_w_20m 同一批次、同一结果目录：已跑完的 w0.3 run（PPO 的 LT、EQ）直接保留，不重跑。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/joint_w_20m
+  steps: 20000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [joint]
+  algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 5                # 一个 driver 跑三个场景（一个批次只能有一个 driver）；任务顺序 算法 → 场景 → 权重
+  checkpoints: [5000000, 10000000, 15000000]
+  skip_done: true
+  variants_per_weight:
+    name: "w{w}"
+    only: [0.3]              # 主线只训练这一组权重；其余权重是支线
+    args: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}

@@ -14,7 +14,7 @@ driver:
   scen: [lt, eq, gt]
   objectives: [lat]
   algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
-  parallel: 3
+  parallel: 6
   checkpoints: [5000000, 10000000, 15000000]
   skip_done: true
   variants:
