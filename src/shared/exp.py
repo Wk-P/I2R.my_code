@@ -120,6 +120,20 @@ def validate(c: dict) -> list[str]:
                     bad.append(f"step {s.get('id')}: train config: {e}")
             if s.get("run") == "script" and not (ROOT / (s.get("with") or {}).get("script", "")).is_file():
                 bad.append(f"step {s.get('id')}: script missing")
+        # one training batch = one driver at a time: its manifest, val watcher and test eval cover the whole batch,
+        # so train steps writing the same batch must share a lane (run one after another), never run side by side
+        lanes: dict[str, set] = {}
+        for s in steps:
+            if s.get("run") == "train":
+                try:
+                    tb = load(s["with"]["config"]).get("batch")
+                except Exception:  # noqa: BLE001  (reported above)
+                    continue
+                lanes.setdefault(tb, set()).add(s.get("lane") or s.get("id"))
+        for tb, ls in lanes.items():
+            if len(ls) > 1:
+                bad.append(f"train batch {tb} is written by steps on lanes {sorted(ls)}: put them on one lane, or run "
+                           f"one step over all scenarios (one driver per batch)")
     return bad
 
 

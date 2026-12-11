@@ -47,6 +47,15 @@ def _commit(script: str) -> tuple[str | None, bool]:
         return None, False
 
 
+def _alive_driver(pid, script: str | None) -> bool:
+    """pid is alive and its command line runs `script` (a reused pid running something else does not count)."""
+    try:
+        cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except (OSError, ValueError):
+        return False
+    return not script or Path(script).name in cmd
+
+
 def write(batch: str, /, **fields) -> Path:
     """Create or update logs/<batch>/manifest.json (atomic); fields are merged into what is there."""
     d = LOGS / batch
@@ -194,6 +203,10 @@ class TrainingBatch:
         """The batch fields; kept from an earlier manifest: created_at, groups, references, runs (and whatever
         `fields` does not set)."""
         assert purpose in TRAIN_PURPOSES, purpose
+        pid = self.old.get("driver_pid")      # one driver per batch: its runs, val watcher and test eval are batch-wide
+        if pid and pid != os.getpid() and _alive_driver(pid, self.old.get("driver_script")):
+            raise RuntimeError(f"logs/{self.batch}: driver pid {pid} ({self.old.get('driver_script')}) still runs this "
+                               f"batch; one driver per batch (run all scenarios in one driver, or wait for it)")
         script = str(Path(script).resolve().relative_to(ROOT))
         commit, _ = _commit(script)
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT, capture_output=True,
@@ -253,6 +266,6 @@ class TrainingBatch:
         bad = validate(self.m)
         if bad:
             raise ValueError(f"logs/{self.batch}/manifest.json breaks docs/data_spec.md: " + "; ".join(bad))
-        tmp = self.path.with_suffix(".json.tmp")
+        tmp = self.path.with_suffix(f".json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(self.m, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)

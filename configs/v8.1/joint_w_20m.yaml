@@ -13,7 +13,7 @@ driver:
   scen: [lt, eq, gt]
   objectives: [joint]
   algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
-  parallel: 2                # 流水线里三个场景各一条通道同时跑：共 6 个并行
+  parallel: 6                # 一个 driver 跑三个场景（一个批次只能有一个 driver）；任务顺序 算法 → 场景 → 权重
   checkpoints: [5000000, 10000000, 15000000]
   skip_done: true
   variants_per_weight:
