@@ -1,0 +1,12 @@
+kind: ops
+batch: publish_mainline
+label: 发布主线清单
+title: 面板主线 / 支线分开显示：把 configs/mainline.yaml 写成 logs/mainline.json
+desc: >-
+  主线（docs/mainline.md）= AR-only、Latency-only、Joint J（w_ar = 0.3），四种 PPO × seed 1 × LT / EQ / GT，20M。
+  面板按 logs/mainline.json 把批次分成主线和支线；joint 批次里只有 w0.3 的 run 算主线。主线清单改了就重跑这一步。
+steps:
+  - id: publish
+    run: script
+    with: {script: src/ops/publish_mainline.py}
+    desc: "configs/mainline.yaml → logs/mainline.json"

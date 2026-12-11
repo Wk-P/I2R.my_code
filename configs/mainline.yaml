@@ -1,0 +1,14 @@
+# 主线清单（docs/mainline.md）：面板据此把批次分成「主线 / 支线」。不在这里的训练批次一律算支线。
+doc: docs/mainline.md
+pipelines: [v81_main]          # 主线的流水线批次
+items:                         # 主线三项；batch 里只有 match 指定的 run 算主线（如 joint 只算 w0.3）
+  - key: ar
+    label: {zh: AR-only, en: AR-only}
+    batch: v81_ar_ppo_20m
+  - key: lat
+    label: {zh: Latency-only, en: Latency-only}
+    batch: v81_lat_ppo_20m
+  - key: joint
+    label: {zh: "Joint J（w_ar = 0.3）", en: "Joint J (w_ar = 0.3)"}
+    batch: v81_joint_w_20m
+    match: {variant: w0.3}

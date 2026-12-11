@@ -162,6 +162,18 @@ cd ~/projects/my-code-panel && .venv/bin/python -m backend.v2.check <批次名> 
 - `auc` = 到该评估点为止 g 的平均（曲线下面积），每个评估点报给剪枝器。
 - trial 的 `value` = 0.5 × 全部评估点 g 的平均 + 0.5 × 最终 g，越低越好。
 
+### 2.4 主线清单（`logs/mainline.json`）
+
+主线的定义见 docs/mainline.md，清单的源文件是 `configs/mainline.yaml`，由 `bin/exp start configs/ops/publish_mainline.yaml` 写成 `logs/mainline.json`（logs/ 会同步到面板镜像）。
+
+| 字段 | 含义 |
+|---|---|
+| `pipelines` | 主线的流水线批次名 |
+| `items[]` | 主线各项：`key`（ar / lat / joint）、`label`（{zh, en}）、`batch`、可选 `match` |
+| `items[].match` | 只有字段全部相等的 run 算主线，如 `{variant: w0.3}`；没有 match 时整个批次的 run 都算 |
+
+面板据此给每个训练批次标 `line`：`main`（在 items 或 pipelines 里）或 `side`（其余训练批次）；主线批次里不满足 match 的 run 标为支线。合并进来的 run（§2.2）随所在批次。
+
 ## 3. run.json（每个 run 一份，训练开始时写入结果目录）
 
 ```json
