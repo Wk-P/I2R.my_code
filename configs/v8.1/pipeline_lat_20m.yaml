@@ -1,0 +1,21 @@
+kind: pipeline
+batch: v81_lat_main
+label: v8.1 主线 latency-only 20M
+title: 主线 latency-only 20M：等 v6 超参复现（v81_ar_mask_v6hp_20m）结束、空出 3 个 GPU 位置，再跑四种 PPO × LT / EQ / GT（12 个 run）
+desc: >-
+  不停正在跑的批次（joint 20M 选权重批次、v6 超参复现）。v6 超参复现的 test 评估结束后，用它的 3 个 GPU 位置跑主线 latency-only 20M，
+  3 个并行。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: wait_v6hp
+    lane: wait
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_ar_mask_v6hp_20m, --eval, test, --poll, 120]}
+    desc: "等 v6 超参复现（9 个 run）训练和 test 评估结束"
+  - id: lat_20m
+    after: [wait_v6hp]
+    lane: gpu
+    run: train
+    with: {config: configs/v8.1/lat_ppo_20m.yaml}
+    desc: "latency-only，四种 PPO × lt / eq / gt，20M 步（12 个 run，3 个并行）"

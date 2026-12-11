@@ -1,0 +1,21 @@
+kind: train
+batch: v81_lat_ppo_20m
+label: v8.1 latency-only · 四种 PPO 20M（主线）
+title: v8.1 latency-only（曼哈顿距离，只算传播）：PPO / Masking（普通版）/ Lagrangian / Repair PPO，big_batch（2048 / 1024，lr 3e-4），20M 环境步，seed 1
+desc: >-
+  主线第 2 项（docs/mainline.md）：latency-only，4 种策略 × 1 个种子 × LT / EQ / GT，20M 步，共 12 个 run。
+  Masking PPO 是普通 MaskablePPO；超参和 AR-only、joint 主线一致。latency-only 的精确解与 v8 相同（results/v8/exact）。
+  取代 v8_lat_ppo_5m（5M，Masking 为 branch-k，降为支线）。
+problem: configs/v8.1/problem.yaml
+driver:
+  space: v8.1/lat_ppo_20m
+  steps: 20000000
+  seeds: [1]
+  scen: [lt, eq, gt]
+  objectives: [lat]
+  algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]
+  parallel: 3
+  checkpoints: [5000000, 10000000, 15000000]
+  skip_done: true
+  variants:
+    big: {hp: {n_steps: 2048, batch_size: 1024, learning_rate: 3.0e-4}}
