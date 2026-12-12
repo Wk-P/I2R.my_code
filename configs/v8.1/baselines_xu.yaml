@@ -1,0 +1,25 @@
+kind: pipeline
+batch: v81_baselines_xu
+label: v8.1 基线：贪心 / 启发式 / TSP
+title: v8.1 主线对比用基线：Nearest Feasible、FFD-PT、BFD-PT、TSP（Xu et al. 2020，适配目标和原目标），test 集 5000 个实例
+desc: >-
+  不训练。和 12-07 的 v7 基线对比同一套算法（src/paper_rl/baselines.py），换到 v8.1 的问题上：曼哈顿距离、J = 0.3·AR + 0.7·(1 − D/40)，
+  实例从 1000 个加到 5000 个，与主线 PPO 的 test 评估相同。AR-only、Latency-only、Combined 各自对应的 ILP 精确解作基准，
+  记录完成率、容量 / 隐私违约率、AR gap、时延 gap、J 相对 gap 和单实例耗时（多进程并行时测得，只作参考）。
+  TSP = SPEA2 + TOPSIS（种群 100、200 代、TOPSIS 等权重，种子 = 实例编号）。
+  贪心 J、best-fit、随机已在批次 v81_joint_baselines 里评估过，不重跑。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+steps:
+  - id: wait_regap
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v6_main_regap, --poll, 15]}
+    desc: "等 v6 历史主表重算（v6_main_regap）结束，空出 CPU"
+  - id: "xu_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [wait_regap]
+    lane: cpu
+    run: script
+    with: {script: src/scripts/baseline_eval.py, args: [--methods, "nearest,ffd_pt,bfd_pt,tsp_ar_d,tsp_ar_al", --scen, "{scen}", --n, 5000,
+           --workers, 12, --w-ar, 0.3, --out, "results/v8.1/baselines_xu/{scen}"]}
+    desc: "{scen}：Nearest / FFD-PT / BFD-PT / TSP 适配 / TSP 原目标，各 5000 个实例"

@@ -34,7 +34,8 @@ def run_chunk(job: tuple) -> list[dict]:
     from paper_rl.baselines import METHODS
     from latency_ar_study import evaluate
     from latency_rl_eval import exact_rows
-    scen, methods, ids = job
+    scen, methods, ids, w_ar = job
+    LAT.set_weight(w_ar)                                   # J and the Combined optimum of this weight
     insts = json.loads((ROOT / "data" / "testset_v6.0.4" / f"{scen}.json").read_text())
     ex = exact_rows(scen, max(ids) + 1, "test")
     ends = LAT.endpoints(scen, "test")
@@ -53,6 +54,7 @@ def run_chunk(job: tuple) -> list[dict]:
             done = bool(ev and ev["feasible"])
             r = {"method": meth, "scenario": scen.upper(), "instance": i, "completed": done, "all_placed": placed,
                  "violated": bool(placed and not ev["feasible"]),
+                 "cap_violated": bool(placed and not ev["capacity_ok"]), "priv_violated": bool(placed and not ev["privacy_ok"]),
                  "AR": round(ev["AR"], 8) if done else "", "D_km": round(ev["D_km"], 8) if done else "",
                  "J": round(LAT.j_value(ev["AR"], ev["D_km"], ends[i]), 8) if done else ""}
             for s, tag in (("AR-only", "ar"), ("Latency-only", "lat"), ("Combined", "joint")):
@@ -73,13 +75,16 @@ def summarize(rows: list[dict]) -> list[dict]:
         f = lambda k: np.array([float(r[k]) for r in ok])
         s = {"method": meth, "scenario": scen, "n": len(rs), "n_completed": len(ok),
              "completion_pct": 100 * len(ok) / len(rs), "violation_pct": 100 * np.mean([r["violated"] for r in rs]),
+             "cap_violation_pct": 100 * np.mean([r["cap_violated"] for r in rs]),
+             "priv_violation_pct": 100 * np.mean([r["priv_violated"] for r in rs]),
              "unplaced_pct": 100 * np.mean([not r["all_placed"] for r in rs])}
         if ok:
             ar, d = f("AR"), f("D_km")
             s.update({"AR_pct": 100 * ar.mean(), "D_km": d.mean(), "J": f("J").mean(),
                       "ar_gap_pct": 100 * np.mean((f("exact_ar_AR") - ar) / f("exact_ar_AR")),
                       "lat_gap_pct": 100 * np.mean((d - f("exact_lat_D_km")) / f("exact_lat_D_km")),
-                      "j_gap": float(np.mean(f("exact_joint_J") - f("J")))})
+                      "j_gap": float(np.mean(f("exact_joint_J") - f("J"))),
+                      "j_gap_rel_pct": 100 * float(np.mean((f("exact_joint_J") - f("J")) / f("exact_joint_J")))})
         s["ms_mean"] = float(np.mean([r["ms"] for r in rs]))
         out.append(s)
     return out
@@ -92,10 +97,11 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--chunk", type=int, default=10)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--w-ar", type=float, default=0.5, help="weight of AR in J (v8.1 main line: 0.3)")
     ap.add_argument("--out", default="results/baselines")
     a = ap.parse_args()
     methods = a.methods.split(",")
-    jobs = [(s, methods, list(range(k, min(k + a.chunk, a.n)))) for s in a.scen.split(",") for k in range(0, a.n, a.chunk)]
+    jobs = [(s, methods, list(range(k, min(k + a.chunk, a.n))), a.w_ar) for s in a.scen.split(",") for k in range(0, a.n, a.chunk)]
     rows, t0 = [], time.time()
     with ProcessPoolExecutor(a.workers) as pool:
         for k, rr in enumerate(pool.map(run_chunk, jobs), 1):
@@ -112,14 +118,14 @@ def main() -> None:
             w.writeheader()
             w.writerows(rr)
     fmt = lambda s, k, p: f"{s[k]:.{p}f}" if k in s else "-"
-    md = ["| 方法 | 场景 | 完整可行 | 违规 | 未放完 | AR % | AR gap % | D km | lat gap % | J | J gap | ms |",
+    md = ["| 方法 | 场景 | 完整可行 | 违规 | 未放完 | AR % | AR gap % | D km | lat gap % | J | J gap % | ms |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in summ:
         md.append(f"| {s['method']} | {s['scenario']} | {s['completion_pct']:.1f}% | {s['violation_pct']:.1f}% | "
                   f"{s['unplaced_pct']:.1f}% | {fmt(s, 'AR_pct', 2)} | {fmt(s, 'ar_gap_pct', 2)} | {fmt(s, 'D_km', 3)} | "
-                  f"{fmt(s, 'lat_gap_pct', 2)} | {fmt(s, 'J', 3)} | {fmt(s, 'j_gap', 3)} | {s['ms_mean']:.1f} |")
+                  f"{fmt(s, 'lat_gap_pct', 2)} | {fmt(s, 'J', 3)} | {fmt(s, 'j_gap_rel_pct', 2)} | {s['ms_mean']:.1f} |")
     md += ["", "gap 都相对各自单目标 ILP：AR gap 对 AR-only 精确解（相对 %），lat gap 对 Latency-only 精确解（相对 %），"
-           "J gap 对 Combined 精确解（绝对）；只统计完整可行的实例，比例按全部实例。"]
+           f"J gap 对 Combined 精确解（相对 %，w_ar = {a.w_ar:g}）；只统计完整可行的实例，比例按全部实例。"]
     (out / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md))
 
