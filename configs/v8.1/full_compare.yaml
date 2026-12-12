@@ -1,0 +1,57 @@
+kind: pipeline
+batch: v81_full_compare
+label: v8.1 主线全面对比
+title: v8.1 主线全面对比：ILP、四种 PPO、贪心、启发式、TSP，三个目标 × 三个场景 × 全部指标
+desc: >-
+  不训练。每种方法在 AR-only、Latency-only、Joint J（w_ar = 0.3）三个目标上都比，同一批 test 实例（每场景 5000 个）、同一个判定函数。
+  指标：gap（只算完成的实例）、隐私违约率、容量违约率、完成率、与 Masking PPO 都完成的同一批实例上的 gap、三个目标各自的 gap、单实例耗时。
+  耗时要在机器空闲时单线程测，所以等支线训练（v81_main）结束后再测；在那之前先出一版不含耗时的总表。
+problem: configs/v8.1/problem.yaml
+on_failure: stop_all
+compare:
+  n: 5000
+  n_time: 200                       # 计时用每场景前 200 个实例，所有方法（含 ILP）相同
+  w_ar: 0.3
+  workers: 10
+  check_tol: 0.0005                 # 策略 gap 与训练批次 test 评估允许的最大差
+  reference: mask_ppo               # 同批对比的参照
+  out: results/v8.1/full_compare
+  xu: results/v8.1/baselines_xu/{scen}
+  algos: [mask_ppo, ppo, lagrange_ppo, repair_ppo]
+  policies:                         # 主线 run（docs/mainline.md）；Masking PPO 是普通 MaskablePPO
+    - {objective: ar, batch: v81_ar_ppo_20m, algos: [ppo, lagrange_ppo, repair_ppo]}
+    - {objective: ar, batch: v81_ar_mask_plain_20m, algos: [mask_ppo]}
+    - {objective: lat, batch: v81_lat_ppo_20m, algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]}
+    - {objective: joint, batch: v81_joint_w_20m, variant: w0.3, algos: [ppo, mask_ppo, lagrange_ppo, repair_ppo]}
+steps:
+  - id: wait_xu
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_baselines_xu, --poll, 15]}
+    desc: "等 Xu 基线（v81_baselines_xu）结束：报告要用它的逐实例结果，也避免抢 CPU"
+  - id: "place_{scen}"
+    foreach: {scen: [lt, eq, gt]}
+    after: [wait_xu]
+    lane: cpu
+    run: script
+    with: {script: src/scripts/full_compare.py, args: [place, --config, configs/v8.1/full_compare.yaml, --scen, "{scen}"]}
+    desc: "{scen}：12 个主线策略和 5 种贪心 / 启发式规则逐实例放置 5000 个实例"
+  - id: report
+    after: [place_lt, place_eq, place_gt]
+    run: script
+    with: {script: src/scripts/full_compare.py, args: [report, --config, configs/v8.1/full_compare.yaml]}
+    desc: "总表第一版（不含耗时）"
+  - id: wait_training
+    after: [report]
+    run: script
+    with: {script: src/ops/wait_batch.py, args: [--batch, v81_main, --poll, 120]}
+    desc: "等支线训练（v81_main）结束，机器空闲后再计时"
+  - id: time
+    after: [wait_training]
+    run: script
+    with: {script: src/scripts/full_compare.py, args: [time, --config, configs/v8.1/full_compare.yaml]}
+    desc: "所有方法（含 ILP）单线程计时，每场景同样的 200 个实例"
+  - id: report_time
+    after: [time]
+    run: script
+    with: {script: src/scripts/full_compare.py, args: [report, --config, configs/v8.1/full_compare.yaml]}
+    desc: "总表最终版（含耗时）"
