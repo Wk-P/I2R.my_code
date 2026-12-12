@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "src" / "scripts"))
 SCENS = ("lt", "eq", "gt")
+STRATEGY = {"mask": "maskable", "repair": "repair", "lagrange": "lagrangian", "none": "unconstraint"}   # names of table_2d.json
 
 
 def run_dir(cfg: dict, r: dict) -> Path:
@@ -123,6 +124,15 @@ def report(cfg: dict) -> None:
     worst = max(runs, key=lambda r: abs(r["gap_old"] - r["gap_paper"]))
     diff = abs(worst["gap_old"] - worst["gap_paper"])
     (dest / "regap.json").write_text(json.dumps(dict(runs=runs, table=table, max_repro_diff=diff), indent=1))
+    # version 2 of the historical AR table for the panel (/api/v2/summary, next to the paper's table_2d.json)
+    three = lambda x: {s: x[s] for s in SCENS}
+    (dest / "table_v2.json").write_text(json.dumps(dict(
+        generated_at=time.strftime("%Y-%m-%d %H:%M:%S"), script="src/ops/reeval_v6_main.py",
+        test_set="data/testset_v6.0.4/{scen}.json", n_test=5000, n_runs=len(runs), max_repro_diff=diff,
+        cells=[dict(strategy=STRATEGY[t["variant"].split("_")[0]], RL_algorithm=t["variant"].split("_")[1].upper(),
+                    seeds=t["seeds"], gap=three(t["gap_new"]), mean=t["gap_new"]["mean"], mean_std=t["gap_new"]["std"],
+                    completion=three(t["completion"]), completion_mean=t["completion"]["mean"],
+                    gap_v1_mean=t["gap_old"]["mean"]) for t in table]), indent=1))
     p = lambda x: f"{100 * x:.2f}%"
     L = ["# v6 主表按 v8.1 口径重算的 AR gap", "",
          "新口径：只算完成的实例，逐实例 (AR* − AR) / AR* 取均值。旧口径：全部实例，1 − mean(AR) / mean(AR*)。",
